@@ -143,13 +143,9 @@ class FeedPage(EpisodeListPage):
         ])
 
     def _on_subscribe(self, _button):
-        settings = self.ctx.settings
-        if settings.get("parental_enabled") and settings.get("parental_require_subscribe"):
-            from ..dialogs import check_parental
+        from ..dialogs import allow_subscribing
 
-            check_parental(self.ctx, lambda: self._do_subscribe())
-            return
-        self._do_subscribe()
+        allow_subscribing(self.ctx, self._do_subscribe)
 
     def _do_subscribe(self):
         if self.feed.state == FEED_ARCHIVED:

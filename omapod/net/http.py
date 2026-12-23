@@ -11,6 +11,7 @@ import base64
 import hashlib
 import http.client
 import os
+import re
 import socket
 import ssl
 import threading
@@ -18,11 +19,11 @@ import urllib.error
 import urllib.request
 import zlib
 from dataclasses import dataclass, field
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from .. import USER_AGENT
 from ..i18n import _
-from ..util import split_login
+from ..util import charset, load_json, split_login
 
 TIMEOUT = 30
 PROXY_AUTH = "Proxy-authorization"  # as urllib's ProxyHandler names the header (Request capitalizes header names)
@@ -72,20 +73,44 @@ class Response:
         return self.headers.get("content-type", "")
 
     def text(self):
-        charset = "utf-8"
+        codec = ""
         for part in self.content_type.split(";")[1:]:
             key, _, value = part.strip().partition("=")
             if key.lower() == "charset" and value:
-                charset = value.strip("\"'")
-        try:
-            return self.body.decode(charset, "replace")
-        except LookupError:
-            return self.body.decode("utf-8", "replace")
+                codec = charset(value.strip("\"'"))
+        return self.body.decode(codec or "utf-8", "replace")
 
     def json(self):
-        import json
+        return load_json(self.text())
 
-        return json.loads(self.text())
+
+def wire_address(url):
+    """An address the way it goes over the wire: the name of the server in its ASCII form (bücher.example is
+    xn--bcher-kva.example), and spaces, control characters and everything that is not ASCII percent-encoded. Feeds
+    write addresses as people do ("/folge 12.mp3", "/März.mp3"), browsers and AntennaPod encode them, and
+    http.client refuses them as they are. What is percent-encoded already stays. ValueError for no web address."""
+    address = (url or "").strip()
+    parts = urlsplit(address)
+    host, port = parts.hostname, parts.port  # .port raises for one that is no number
+    if not host:
+        raise ValueError("no server in the address")
+    if not parts.netloc.isascii():
+        login, at, _server = parts.netloc.rpartition("@")
+        address = urlunsplit(parts._replace(netloc=login + at + _ascii_host(host) + (f":{port}" if port else "")))
+    return _NOT_ON_THE_WIRE.sub(lambda match: quote(match.group(0), safe="", errors="replace"), address)
+
+
+_NOT_ON_THE_WIRE = re.compile(r"[^\x21-\x7e]+")
+
+
+def _ascii_host(host):
+    """The host in lower case and in its ASCII form. ValueError when it has none, and for the few characters that
+    Python writes as others and browsers do not: straße.example would become strasse.example, somebody else's."""
+    if host.isascii():
+        return host.lower()
+    if any(character in "\u00df\u1e9e\u03c2\u200c\u200d" for character in host):
+        raise ValueError(f"cannot write {host!r} in ASCII")
+    return host.encode("idna").decode("ascii").lower()
 
 
 def _origin(url):
@@ -93,11 +118,11 @@ def _origin(url):
     number, and such an address is no origin of anything (auth_allowed)."""
     try:
         parts = urlsplit(url)
-        scheme, port = parts.scheme.lower(), parts.port
+        scheme, port, host = parts.scheme.lower(), parts.port, _ascii_host(parts.hostname or "")
     except ValueError:
         # Not read as "the default port": another program (ffmpeg, for streams) may read a port out of it.
         return "", "", None
-    return scheme, (parts.hostname or "").lower(), port or {"http": 80, "https": 443}.get(scheme)
+    return scheme, host, port or {"http": 80, "https": 443}.get(scheme)
 
 
 def auth_allowed(owner, target):
@@ -426,7 +451,15 @@ def describe_error(error, url=""):
         return _("Connection error"), str(error) or error.__class__.__name__
     if isinstance(error, OSError):
         return _("IO error"), str(error)
+    if isinstance(error, ValueError):  # from the parts of an address (wire_address) or http.client's checks
+        return _("This is not a valid web address."), str(error)
     return _("Unknown error"), repr(error)
+
+
+# A gzip file may consist of several parts, each with its own header. Programs that compress in parallel write one for
+# every 64 KB and more; an answer of a few MB could be made of a hundred thousand empty ones.
+MAX_GZIP_PARTS = 10_000
+_UNPACK_CHUNK = 64 * 1024
 
 
 def _decompress(body, encoding, max_bytes):
@@ -440,27 +473,47 @@ def _decompress(body, encoding, max_bytes):
     else:
         return body
     for wbits in formats:
-        out, rest = bytearray(), body
         try:
-            while rest:
-                unpacker = zlib.decompressobj(wbits)
-                out += unpacker.decompress(rest, max_bytes + 1 - len(out))
-                if len(out) > max_bytes:
-                    return None
-                if not unpacker.eof:
-                    raise zlib.error("the compressed data ends early")
-                # A gzip answer may consist of several members, like gzip.decompress reads them.
-                rest = unpacker.unused_data.lstrip(b"\0") if wbits > zlib.MAX_WBITS else b""
-            return bytes(out)
+            return _unpack(memoryview(body), wbits, max_bytes)
         except zlib.error:
             continue
     return body
+
+
+def _unpack(body, wbits, max_bytes):
+    """body unpacked, None when that is more than max_bytes. It is handed over in chunks: what follows a part comes
+    back as a copy (unused_data), and copying the whole rest for each part would take quadratic time."""
+    out, position, size = bytearray(), 0, len(body)
+    for _part in range(MAX_GZIP_PARTS):
+        unpacker = zlib.decompressobj(wbits)
+        while not unpacker.eof:
+            chunk = unpacker.unconsumed_tail or body[position:position + _UNPACK_CHUNK]
+            if not chunk:
+                raise zlib.error("the compressed data ends early")
+            if not unpacker.unconsumed_tail:
+                position += len(chunk)
+            out += unpacker.decompress(chunk, max_bytes + 1 - len(out))
+            if len(out) > max_bytes:
+                return None
+        position -= len(unpacker.unused_data)
+        if wbits <= zlib.MAX_WBITS:
+            return bytes(out)
+        while position < size and not body[position]:  # padding between the parts, as gzip.decompress skips it
+            position += 1
+        if position >= size:
+            return bytes(out)
+    raise zlib.error("too many parts")
 
 
 def _prepare(url, method, headers, data, auth, auth_url):
     """A request whose credentials (auth, user:password in the address or an Authorization header) go only to
     the address they belong to: auth_url, by default the address itself (see auth_allowed)."""
     url, user, password = split_userinfo(url)
+    try:
+        url = wire_address(url)
+    except ValueError as error:
+        reason, detail = describe_error(error)
+        raise HttpError(reason, detail=detail, url=url) from None
     if not has_login(auth) and (user or password):
         auth, auth_url = (user, password), url
     req = urllib.request.Request(url, data=data, method=method)
@@ -492,6 +545,12 @@ def open_url(url, method="GET", headers=None, data=None, auth=None, timeout=TIME
     return response, req.redirect_chain
 
 
+def sendable(value):
+    """Whether a value the server once sent (an ETag, a date) can go back to it in a header. http.client refuses
+    line breaks and what is not Latin-1, and the podcast would then never be read again."""
+    return bool(value) and value.isprintable() and all(ord(character) < 256 for character in value)
+
+
 def request(url, method="GET", headers=None, data=None, auth=None, timeout=TIMEOUT, etag="", last_modified="",
             max_bytes=64 * 1024 * 1024, cert_sha256="", auth_url="", total=None):
     """Fetch a whole resource into memory. Raises NotModified for 304, HttpError otherwise.
@@ -500,9 +559,9 @@ def request(url, method="GET", headers=None, data=None, auth=None, timeout=TIMEO
     another host, even one that asks for them; HttpError.final_url names the address that answered.
     timeout limits each wait for the server, total (by default total_time(timeout)) the whole request."""
     defaults = {"Accept-Encoding": "gzip, deflate"}
-    if etag:
+    if sendable(etag):
         defaults["If-None-Match"] = etag
-    if last_modified:
+    if sendable(last_modified):
         defaults["If-Modified-Since"] = last_modified
     req = _prepare(url, method, {**defaults, **(headers or {})}, data, auth, auth_url)
     url = req.full_url
@@ -526,6 +585,8 @@ def _request(req, url, timeout, max_bytes, cert_sha256, deadline):
                 raise TimeoutError()
             if len(body) > max_bytes:
                 raise HttpError(_("The response is too large."), url=url)
+            if handle.length:  # less than the Content-Length: read() with a limit does not mind
+                raise http.client.IncompleteRead(b"", handle.length)
             headers_out = {k.lower(): v for k, v in handle.headers.items()}
             body = _decompress(body, headers_out.get("content-encoding"), max_bytes)
             if body is None:
@@ -538,7 +599,8 @@ def _request(req, url, timeout, max_bytes, cert_sha256, deadline):
             raise NotModified() from None
         reason, detail = describe_error(error, url)
         raise HttpError(reason, status=error.code, detail=detail, url=url, final_url=error.geturl()) from None
-    except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
+        # ValueError: a redirect to an address that is none.
         reason, detail = describe_error(error, url)
         inner = error.reason if isinstance(error, urllib.error.URLError) else error
         kind = CertificateError if isinstance(inner, ssl.SSLCertVerificationError) else HttpError

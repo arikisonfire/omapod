@@ -97,12 +97,13 @@ def _object(response):
 
 
 def _stamp(value):
-    """The server's timestamp: 0 (which means 'from the start' next time) when it is not a usable number."""
+    """The server's timestamp, to ask for what is newer than that next time: 0 ('from the start') when it is not a
+    usable number, and never later than now. A server whose clock was ahead once would otherwise have nothing new to
+    say until then; asked for too much, it only repeats what is known here already."""
     try:
-        number = int(value or 0)
+        return max(0, min(int(value or 0), int(time.time())))
     except (TypeError, ValueError, OverflowError):
         return 0
-    return number if 0 <= number < 2 ** 53 else 0
 
 
 def _actions(data):
@@ -169,9 +170,9 @@ class GpodderNet:
     def devices(self):
         user = quote(self.username, safe="")
         data = self._request(self._url(f"/api/2/devices/{user}.json")).json()
-        return [{"id": d.get("id"), "caption": d.get("caption") or d.get("id"), "type": d.get("type"),
-                 "subscriptions": d.get("subscriptions", 0)} for d in (data if isinstance(data, list) else [])
-                if isinstance(d, dict)]
+        return [{"id": d["id"], "caption": d.get("caption") if isinstance(d.get("caption"), str) else d["id"]}
+                for d in (data if isinstance(data, list) else [])[:200] if isinstance(d, dict)
+                and isinstance(d.get("id"), str)]
 
     def configure_device(self, device_id, caption, kind="laptop"):
         user = quote(self.username, safe="")
@@ -325,7 +326,7 @@ class Nextcloud:
     def upload_subscription_changes(self, added, removed):
         self._request(self._url("/subscription_change/create"), method="POST",
                       payload={"add": list(added), "remove": list(removed)})
-        return int(time.time())
+        return 0  # it does not say what time it has; this computer's clock may be ahead of it (see _stamp)
 
     def get_episode_actions(self, since):
         # Without allActions GPodder Sync answers with play actions only; versions that keep no others ignore it.
@@ -336,7 +337,7 @@ class Nextcloud:
         for start in range(0, len(actions), UPLOAD_BULK_SIZE):
             self._request(self._url("/episode_action/create"), method="POST",
                           payload=list(actions[start:start + UPLOAD_BULK_SIZE]))
-        return int(time.time())
+        return 0
 
 
 class UntrustedCertificate(SyncError):
@@ -443,7 +444,8 @@ class NextcloudLoginFlow:
         return UntrustedCertificate(self.server, certificate)
 
     def poll(self):
-        """Returns (server, login_name, app_password) once granted, None while waiting. The server is the one
+        """Returns (server, login_name, app_password) once granted, None while waiting (also when the network is gone
+        for a moment, or the server busy: the user is still in the browser). The server is the one
         Nextcloud names if the app password may go there (auth_allowed: the same origin as the login, or its https
         upgrade), otherwise the one the login ran on: behind a proxy, Nextcloud often does not know it is reached
         with https, or under which name."""
@@ -452,7 +454,8 @@ class NextcloudLoginFlow:
                                     headers={"Content-Type": "application/x-www-form-urlencoded"}, timeout=30,
                                     cert_sha256=self.cert_sha256)
         except http.HttpError as error:
-            if error.status == 404:
+            gone = not error.status and not isinstance(error, http.CertificateError)
+            if gone or error.status == 404 or error.status >= 500:
                 return None
             raise SyncError(_explain(error)) from None
         try:

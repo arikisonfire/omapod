@@ -103,7 +103,7 @@ def theme_dir():
 def _load_toml(path):
     try:
         raw = Path(path).read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, ValueError):  # ValueError: no UTF-8
         return {}
     if tomllib is not None:
         try:
@@ -165,8 +165,8 @@ def read_theme():
         colors.update(raw_colors)
     name = ""
     try:
-        name = (STATE_CURRENT / "theme.name").read_text().strip()
-    except OSError:
+        name = (STATE_CURRENT / "theme.name").read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
         name = folder.name
     bg = parse_hex(colors.get("background")) or parse_hex(FALLBACK["background"])
     mode = str(colors.get("mode") or "").lower()
@@ -180,7 +180,7 @@ def read_theme():
         if isinstance(font, dict) and font.get("base-size"):
             try:
                 base = int(font["base-size"])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):  # TOML has numbers like inf
                 pass
         ctrl = source.get("controls") or source.get("style") or {}
         if isinstance(ctrl, dict):
@@ -204,7 +204,7 @@ def hypr_rounding():
 def _alpha_token(controls, key, default):
     try:
         return max(0.0, min(1.0, float(controls.get(key, default))))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 

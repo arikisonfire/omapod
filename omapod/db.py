@@ -9,6 +9,7 @@ import glob
 import json
 import os
 import random
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -17,7 +18,7 @@ from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 from .models import FEED_PREVIEW, FEED_SUBSCRIBED, LOCAL_PREFIX, NEW, PLAYED, UNPLAYED, Episode, Feed
-from .util import plain_address, scrub_logins, split_login
+from .util import now_s, plain_address, scrub_logins, split_login, whole_text
 
 SCHEMA_VERSION = 1
 
@@ -258,9 +259,14 @@ FEED_ADDRESSES = ("link", "image_url", "next_page_url")
 EPISODE_ADDRESSES = ("link", "image_url", "media_url", "chapters_url", "transcript_url", "social_url")
 
 
+MAX_LOG_TEXT = 4000  # what a server answered, in the download log
+
+
 def _encode(value):
     if isinstance(value, (list, dict)):
-        return json.dumps(value, ensure_ascii=False)
+        value = json.dumps(value, ensure_ascii=False)
+    if isinstance(value, str):
+        return whole_text(value)
     if isinstance(value, bool):
         return int(value)
     return value
@@ -289,6 +295,18 @@ def _episode_values(values):
         return values
     return {name: plain_address(value) if name in EPISODE_ADDRESSES and isinstance(value, str) else value
             for name, value in values.items()}
+
+
+def _containing(text, columns):
+    """An SQL condition and its parameters: one of the columns contains the text, whatever its case. LIKE ignores case
+    only for A to Z, so a text with other letters is looked for in the ways it can be written ("ärzte", "Ärzte",
+    "ÄRZTE"). % and _ stand for themselves."""
+    text = whole_text(text)
+    ways = [text] if text.isascii() else list(dict.fromkeys(
+        (text, text.lower(), text.upper(), text.title(), text[:1].upper() + text[1:].lower())))
+    patterns = ["%" + re.sub(r"([\\%_])", r"\\\1", way) + "%" for way in ways]
+    condition = " OR ".join(f"{column} LIKE ? ESCAPE '\\'" for column in columns for _way in ways)
+    return f"({condition})", patterns * len(columns)
 
 
 def smart_shuffle(episodes, newest_first=False):
@@ -410,6 +428,8 @@ def rebuild(source, target):
             conn.execute("DELETE FROM episodes WHERE feed_id NOT IN (SELECT id FROM feeds)")
             for table in ("queue", "chapters"):
                 conn.execute(f"DELETE FROM {table} WHERE episode_id NOT IN (SELECT id FROM episodes)")
+            # What was noted about files of the other computer (Database.set_here): those are not here.
+            conn.execute("DELETE FROM meta WHERE key GLOB 'here:*'")
             # The statistics read the day as a date.
             conn.execute("DELETE FROM listen_log WHERE day NOT GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'")
             conn.execute("COMMIT")
@@ -466,11 +486,13 @@ class Database:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 yield conn
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            else:
                 conn.execute("COMMIT")
+            except BaseException:
+                # On some errors (a full disk) SQLite has rolled back by itself. Doing it again fails, and that
+                # error would stand in for the one that says what happened.
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
 
     def revision(self):
         """Differs after every commit: data_version counts those of other connections (worker threads, the
@@ -583,7 +605,23 @@ class Database:
 
     def set_meta(self, key, value):
         self.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                     (key, str(value)))
+                     (key, whole_text(str(value))))
+
+    # Facts about files of this computer: which file the start of a download belongs to ("part", by episode), where
+    # the files of an added folder are ("mounts", by podcast). They do not come along with an imported library (rebuild).
+
+    def get_here(self, kind, ref_id, default=None):
+        return self.get_meta(f"here:{kind}:{ref_id}", default)
+
+    def set_here(self, kind, ref_id, value):
+        self.set_meta(f"here:{kind}:{ref_id}", value)
+
+    def forget_here(self, kind, ref_id):
+        self.execute("DELETE FROM meta WHERE key = ?", (f"here:{kind}:{ref_id}",))
+
+    def here_ids(self, kind):
+        return [int(row[0].rpartition(":")[2]) for row in
+                self.query("SELECT key FROM meta WHERE key GLOB ?", (f"here:{kind}:[0-9]*",))]
 
     # -- feeds -----------------------------------------------------------
 
@@ -651,21 +689,21 @@ class Database:
     # -- episodes --------------------------------------------------------
 
     def _where(self, filters, feed_id=None, extra=None, params=None):
-        clauses = []
-        params = params if params is not None else []
+        clauses, values = [], []
         for token in filters or ():
             if token in FILTERS:
                 clauses.append(FILTERS[token])
         if feed_id is not None:
             clauses.append("e.feed_id = ?")
-            params.append(feed_id)
+            values.append(feed_id)
         if extra:
             clauses.append(extra)
-        return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
+            values += params or []  # in the order of the question marks
+        return (" WHERE " + " AND ".join(clauses)) if clauses else "", values
 
     def get_episodes(self, filters=(), sort="date_desc", feed_id=None, limit=None, offset=0, extra=None,
                      params=None, full=False):
-        where, params = self._where(filters, feed_id, extra, list(params or []))
+        where, params = self._where(filters, feed_id, extra, params)
         sql = (SELECT_EPISODES_FULL if full else SELECT_EPISODES) + where
         python_sort = sort in ("random", "smart_shuffle_asc", "smart_shuffle_desc")
         if not python_sort:
@@ -682,7 +720,7 @@ class Database:
         return episodes
 
     def count_episodes(self, filters=(), feed_id=None, extra=None, params=None):
-        where, params = self._where(filters, feed_id, extra, list(params or []))
+        where, params = self._where(filters, feed_id, extra, params)
         return self.scalar("SELECT COUNT(*) FROM episodes e JOIN feeds f ON f.id = e.feed_id "
                            "LEFT JOIN queue q ON q.episode_id = e.id" + where, params, 0)
 
@@ -761,16 +799,14 @@ class Database:
         return None
 
     def search_episodes(self, text, feed_id=None, limit=200):
-        like = f"%{text}%"
-        extra = "(e.title LIKE ? OR e.description LIKE ? OR f.title LIKE ? OR f.custom_title LIKE ? OR f.author LIKE ?)"
+        extra, params = _containing(text, ("e.title", "e.description", "f.title", "f.custom_title", "f.author"))
         return self.get_episodes(("subscribed",) if feed_id is None else (), "date_desc", feed_id=feed_id,
-                                 limit=limit, extra=extra, params=[like] * 5)
+                                 limit=limit, extra=extra, params=params)
 
     def search_feeds(self, text):
-        like = f"%{text}%"
-        rows = self.query(self.feed_counts_sql() + " WHERE f.state != 0 AND (f.title LIKE ? OR f.custom_title LIKE ? "
-                          "OR f.author LIKE ? OR f.description LIKE ?) ORDER BY f.title COLLATE NOCASE",
-                          (like, like, like, like))
+        where, params = _containing(text, ("f.title", "f.custom_title", "f.author", "f.description"))
+        rows = self.query(self.feed_counts_sql() + f" WHERE f.state != 0 AND {where} ORDER BY f.title COLLATE NOCASE",
+                          params)
         return [Feed.from_row(row) for row in rows]
 
     # -- queue -----------------------------------------------------------
@@ -789,33 +825,39 @@ class Database:
     # -- chapters --------------------------------------------------------
 
     def get_chapters(self, episode_id):
+        from .feeds.chapters import MAX_CHAPTERS  # the limit for what a feed sends; an imported library has none
+
         return self.query("SELECT start_ms, title, url, image_url, source FROM chapters "
-                          "WHERE episode_id = ? ORDER BY start_ms", (episode_id,))
+                          "WHERE episode_id = ? ORDER BY start_ms LIMIT ?", (episode_id, MAX_CHAPTERS))
 
     def set_chapters(self, episode_id, chapters, source):
         with self.tx() as conn:
             conn.execute("DELETE FROM chapters WHERE episode_id = ?", (episode_id,))
             conn.executemany(
                 "INSERT INTO chapters(episode_id, start_ms, title, url, image_url, source) VALUES(?, ?, ?, ?, ?, ?)",
-                [(episode_id, int(c["start"]), c.get("title") or "", plain_address(c.get("url") or ""),
-                  plain_address(c.get("image") or ""), source) for c in chapters],
+                [(episode_id, int(c["start"]), whole_text(c.get("title") or ""),
+                  whole_text(plain_address(c.get("url") or "")), whole_text(plain_address(c.get("image") or "")), source)
+                 for c in chapters],
             )
             conn.execute("UPDATE episodes SET has_chapters = ? WHERE id = ?", (1 if chapters else 0, episode_id))
 
     # -- download log ------------------------------------------------------
 
     def add_log(self, kind, ref_id, title, url, success, reason="", detail=""):
-        from .util import now_s
-
+        texts = [whole_text(str(text or ""))[:MAX_LOG_TEXT] for text in (title, plain_address(url or ""), reason, detail)]
         with self.tx() as conn:
             conn.execute("INSERT INTO download_log(ts, kind, ref_id, title, url, success, reason, detail) "
                          "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                         (now_s(), kind, ref_id or 0, title or "", plain_address(url or ""), 1 if success else 0,
-                          reason, detail))
+                         (now_s(), kind, ref_id or 0, *texts[:2], 1 if success else 0, *texts[2:]))
             conn.execute("DELETE FROM download_log WHERE id NOT IN (SELECT id FROM download_log ORDER BY ts DESC LIMIT 500)")
 
     def get_log(self, limit=200):
         return self.query("SELECT * FROM download_log ORDER BY ts DESC, id DESC LIMIT ?", (limit,))
+
+    def in_log(self, kind, ref_id, reason, detail):
+        """Whether the log says exactly this already."""
+        return self.query_one("SELECT 1 FROM download_log WHERE kind = ? AND ref_id = ? AND reason = ? AND detail = ?",
+                              (kind, ref_id, reason, whole_text(detail)[:MAX_LOG_TEXT])) is not None
 
     def clear_log(self):
         self.execute("DELETE FROM download_log")
@@ -832,8 +874,6 @@ class Database:
     # -- sync queue --------------------------------------------------------
 
     def sync_enqueue(self, kind, payload):
-        from .util import now_s
-
         self.execute("INSERT INTO sync_queue(kind, payload, created) VALUES(?, ?, ?)",
                      (kind, json.dumps(scrub_logins(payload), ensure_ascii=False), now_s()))
 
@@ -874,13 +914,14 @@ class Database:
         return states
 
     def set_remote_downloads(self, rows):
-        """rows: (media address, guid, downloaded, time); an older action never replaces a newer one."""
+        """rows: (media address, guid, downloaded, time); an older action never replaces a newer one, unless that is
+        from the future (see mark_sync_seen)."""
         with self.tx() as conn:
             conn.executemany(
                 "INSERT INTO remote_downloads(episode, guid, downloaded, ts) VALUES(?, ?, ?, ?) "
                 "ON CONFLICT(episode) DO UPDATE SET guid = excluded.guid, downloaded = excluded.downloaded, "
-                "ts = excluded.ts WHERE excluded.ts >= remote_downloads.ts",
-                [(plain_address(episode), guid or "", 1 if downloaded else 0, int(ts))
+                "ts = excluded.ts WHERE excluded.ts >= remote_downloads.ts OR remote_downloads.ts > ?",
+                [(plain_address(episode), guid or "", 1 if downloaded else 0, int(ts), now_s() + 86400)
                  for episode, guid, downloaded, ts in rows])
 
     def remote_downloads(self):
@@ -898,11 +939,13 @@ class Database:
         return seen
 
     def mark_sync_seen(self, pairs, conn=None):
-        """pairs: (key, epoch seconds); keeps the newest time per key."""
-        pairs = [(str(key), int(ts)) for key, ts in pairs if key and ts]
+        """pairs: (key, epoch seconds); keeps the newest time per key, except one more than a day ahead (the clock of
+        a device was wrong, see sync.service.sane)."""
+        pairs = [(str(key), int(ts), now_s() + 86400) for key, ts in pairs if key and ts]
         if not pairs:
             return
-        sql = "INSERT INTO sync_seen(key, ts) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET ts = MAX(ts, excluded.ts)"
+        sql = ("INSERT INTO sync_seen(key, ts) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET "
+               "ts = CASE WHEN ts > ? THEN excluded.ts ELSE MAX(ts, excluded.ts) END")
         if conn is not None:
             conn.executemany(sql, pairs)
         else:

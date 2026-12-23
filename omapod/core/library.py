@@ -6,25 +6,30 @@ cleanup, download log) happen in one place regardless of who triggers
 them: the UI, the player, the bar plugin or the headless refresh.
 """
 
+import json
 import os
 import random
 import re
+import stat as stat_module
 import threading
+import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 from ..config import (SHARED_SYNC_RESET, chosen_folder, move_into, open_podcast_folder, opened_download,
-                      others_can_change, owns_file, remove_download, trust_folder, trusted_folders)
+                      others_can_change, owns_file, remove_download, remove_partials, trust_folder, trusted_folders)
 from ..events import bus
 from ..feeds import chapters as chapter_utils
-from ..feeds.parser import FeedParseError, NotAFeedError, parse_feed
+from ..feeds.parser import MAX_ITEMS, FeedParseError, NotAFeedError, parse_feed
 from ..i18n import _, ngettext
 from ..models import (ACTION_GLOBAL, ACTION_INBOX, ACTION_NOTHING, ACTION_QUEUE, AUDIO_EXTENSIONS, FEED_ARCHIVED,
                       FEED_PREVIEW, FEED_SUBSCRIBED, LOCAL_PREFIX, NEW, PLAYED, UNPLAYED, VIDEO_EXTENSIONS)
 from ..net import http
-from ..util import now_ms, now_s, plain_address, split_login, sync_address, sync_feed_address
+from ..util import (clamp_ms, feed_address, now_ms, now_s, plain_address, split_login, sync_address,
+                    sync_feed_address)
 
 ACTION_CODES = {"inbox": ACTION_INBOX, "queue": ACTION_QUEUE, "nothing": ACTION_NOTHING}
 
@@ -46,6 +51,65 @@ class RefreshResult:
 
 def _norm_title(title):
     return re.sub(r"\W+", " ", (title or "").casefold()).strip()
+
+
+def _day(ts):
+    """The calendar day of a time here; None for one that no calendar has (an imported library's)."""
+    try:
+        return time.localtime(ts)[:3]
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _looks_the_same(item, row, common_title):
+    """Whether an item with an identifier and a file address nobody has seen is a saved episode of the same title that
+    the host has given new ones: published the same day, about as long, sound or video like it (AntennaPod's
+    FeedItemDuplicateGuesser). A title that several episodes have ("News") says little about which one it is: for
+    those the time of publication has to be the same. Taking a new episode for an old one loses it, the other way
+    round one shows up twice."""
+    if not item.pub_date or not row["pub_date"]:
+        return False
+    if common_title:
+        if abs(item.pub_date - row["pub_date"]) >= 60:
+            return False
+    elif _day(item.pub_date) is None or _day(item.pub_date) != _day(row["pub_date"]):
+        return False
+    if item.duration and row["duration"] and abs(item.duration - row["duration"]) >= 10 * 60 * 1000:
+        return False
+    kinds = {(kind or "").partition("/")[0].lower() for kind in (item.media_type, row["media_type"])} - {""}
+    return len(kinds) < 2
+
+
+def saved_episodes(items, rows):
+    """Which saved episode each item of a feed is: {place in items: row}. First by the identifier, then by the
+    address of the file, then by its looks (_looks_the_same). A saved episode belongs to one item at most: another
+    one that resembles it is an episode of its own."""
+    found, taken = {}, set()
+
+    def pair(place, row):
+        if row is not None and row["id"] not in taken:
+            found[place] = row
+            taken.add(row["id"])
+
+    by_guid = {row["guid"]: row for row in rows if row["guid"]}
+    for place, item in enumerate(items):
+        pair(place, by_guid.get(item.guid))
+    by_media = {row["media_url"]: row for row in rows if row["media_url"]}
+    for place, item in enumerate(items):
+        if place not in found:
+            pair(place, by_media.get(item.media_url))
+    by_title = {}
+    for row in rows:
+        by_title.setdefault(_norm_title(row["title"]), []).append(row)
+    times_listed = Counter(_norm_title(item.title) for item in items)
+    for place, item in enumerate(items):
+        title = _norm_title(item.title)
+        if place in found or not title:
+            continue
+        alike = by_title.get(title, [])
+        common = len(alike) > 1 or times_listed[title] > 1
+        pair(place, next((row for row in alike if row["id"] not in taken and _looks_the_same(item, row, common)), None))
+    return found
 
 
 def parse_terms(text):
@@ -106,6 +170,13 @@ def move_to_trash(path):
         Gio.File.new_for_path(str(path)).trash(None)
     except GLib.Error as error:
         raise OSError(error.message) from None
+
+
+def _writable_name(path):
+    try:
+        return bool(str(path).encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
 
 
 class Library:
@@ -214,10 +285,10 @@ class Library:
     def preview(self, url, username="", password=""):
         """Fetch a feed and store it as a preview (or return the existing podcast). Returns feed id."""
         url = url.strip()
-        if url.lower().startswith("feed://"):
-            url = "https://" + url[7:]
-        if not re.match(r"^https?://", url, re.I) and not url.startswith(LOCAL_PREFIX):
-            url = "https://" + url
+        if not url.startswith(LOCAL_PREFIX):
+            url = feed_address(url)
+            if not url:
+                raise http.HttpError(_("Enter a web address that starts with https:// or http://."))
         # A login written into the address (https://user:password@host/feed) becomes the podcast's login. In the
         # address it would go wherever the address goes: to the sync server, into exports and the download log.
         url, user, secret = split_login(url)
@@ -246,11 +317,12 @@ class Library:
         return feed_id
 
     def subscribe_url(self, url, username="", password=""):
+        """For lists of podcasts: whoever imports one says at the end how it went, not for each podcast."""
         feed_id = self.preview(url, username, password)
-        self.subscribe(feed_id)
+        self.subscribe(feed_id, announce=False)
         return feed_id
 
-    def subscribe(self, feed_id):
+    def subscribe(self, feed_id, announce=True):
         feed = self.db.get_feed(feed_id)
         if feed is None or feed.state == FEED_SUBSCRIBED:
             return
@@ -262,7 +334,8 @@ class Library:
             self.sync_action(episode, "play", episode.duration // 1000, episode.duration // 1000,
                              episode.duration // 1000)
         self._changed(feeds=True)
-        bus.emit("message", _("Subscribed to {title}").format(title=feed.display_title), "info")
+        if announce:
+            bus.emit("message", _("Subscribed to {title}").format(title=feed.display_title), "info")
 
     def unsubscribe(self, feed_ids, sync=True):
         for feed_id in list(feed_ids):
@@ -278,10 +351,15 @@ class Library:
                     self.downloads.cancel(episode.id)
             if feed.is_local:
                 trust_folder(feed.local_path, False)  # a podcast of this folder later has to be chosen again
+                self.db.forget_here("mounts", feed_id)
             else:
                 for episode in episodes:
-                    self._remove_file(episode)
+                    try:
+                        self._remove_file(episode)
+                    except OSError as error:
+                        bus.emit("message", str(error), "error")
                 folder = self.feed_folder(feed)
+                self._discard_partials(folder.name, [episode.id for episode in episodes])
                 try:
                     if folder.exists() and not any(folder.iterdir()):
                         folder.rmdir()
@@ -328,63 +406,76 @@ class Library:
             feed = self.db.get_feed(feed_id)
             if feed is None:
                 return RefreshResult(feed_id, error="gone")
-            if feed.is_local:
-                return self._refresh_local(feed)
-            result = RefreshResult(feed_id)
-            self.db.update_feed(feed_id, last_refresh_attempt=now_s())
             try:
-                response = self.fetch(feed.url, feed.username, feed.password,
-                                      etag="" if force or full else feed.etag,
-                                      last_modified="" if force or full else feed.last_modified)
-                parsed = parse_feed(response.body, response.url)
-                pages = [parsed]
-                if full:
-                    seen = {feed.url}
-                    next_url = parsed.next_page_url
-                    while next_url and next_url not in seen and len(pages) < 200:
-                        seen.add(next_url)
-                        page = parse_feed(self.fetch(next_url, feed.username, feed.password, auth_url=feed.url).body,
-                                          next_url)
-                        pages.append(page)
-                        next_url = page.next_page_url
-            except http.NotModified:
-                self.db.update_feed(feed_id, last_refresh=now_s(), refresh_error="")
-                result.not_modified = True
+                return self._refresh_local(feed) if feed.is_local else self._refresh_feed(feed, force, full)
+            except Exception as error:
+                # Nothing foreseen. The podcast says so, like for any other failure: otherwise it would just never
+                # have a new episode again.
+                import traceback
+
+                traceback.print_exc()
+                result = RefreshResult(feed_id, error=_("Unknown error"))
+                self._refresh_failed(feed, result.error, repr(error))
                 return result
-            except AuthRequired as error:
-                # A host the feed redirects to never gets the podcast's password, so entering it again would not
-                # help: name the host that asks instead.
-                withheld = http.withheld(feed.url, error.url)
-                result.error = withheld or _("Authentication error. Make sure that username and password are "
-                                             "correct.")
-                self._refresh_failed(feed, result.error, f"HTTP 401: {error.url}" if withheld else "HTTP 401")
-                if not withheld:
-                    bus.emit("auth-required", feed_id)
-                return result
-            except http.HttpError as error:
-                result.error = str(error)
-                self._refresh_failed(feed, result.error, error.detail)
-                return result
-            except NotAFeedError as error:
-                result.error = _("The podcast host's server sent a website, not a podcast.")
-                self._refresh_failed(feed, result.error, str(error))
-                return result
-            except FeedParseError as error:
-                result.error = _("The podcast host's server sent a broken podcast feed.")
-                self._refresh_failed(feed, result.error, str(error))
-                return result
-            with self.db.tx() as conn:
-                for page in pages:
-                    result.new_ids += self._merge(conn, feed_id, page, first_fetch=False,
-                                                  update_meta=page is pages[0])
-                self.db.update_feed(feed_id, conn=conn, etag=response.etag, last_modified=response.last_modified,
-                                    last_refresh=now_s(), refresh_error="")
-            moved_to = parsed.new_feed_url or response.permanent_url
-            if moved_to and moved_to != feed.url:
-                self._move_feed(feed, moved_to)
-            if result.new_ids:
-                self._after_new_episodes(feed_id, result.new_ids)
+
+    def _refresh_feed(self, feed, force, full):
+        feed_id = feed.id
+        result = RefreshResult(feed_id)
+        self.db.update_feed(feed_id, last_refresh_attempt=now_s())
+        try:
+            response = self.fetch(feed.url, feed.username, feed.password,
+                                  etag="" if force or full else feed.etag,
+                                  last_modified="" if force or full else feed.last_modified)
+            parsed = parse_feed(response.body, response.url)
+            pages = [parsed]
+            if full:
+                seen = {feed.url}
+                next_url = parsed.next_page_url
+                while (next_url and next_url not in seen and len(pages) < 200
+                       and sum(len(page.items) for page in pages) < MAX_ITEMS):
+                    seen.add(next_url)
+                    page = parse_feed(self.fetch(next_url, feed.username, feed.password, auth_url=feed.url).body,
+                                      next_url)
+                    pages.append(page)
+                    next_url = page.next_page_url
+        except http.NotModified:
+            self.db.update_feed(feed_id, last_refresh=now_s(), refresh_error="")
+            result.not_modified = True
             return result
+        except AuthRequired as error:
+            # A host the feed redirects to never gets the podcast's password, so entering it again would not
+            # help: name the host that asks instead.
+            withheld = http.withheld(feed.url, error.url)
+            result.error = withheld or _("Authentication error. Make sure that username and password are "
+                                         "correct.")
+            self._refresh_failed(feed, result.error, f"HTTP 401: {error.url}" if withheld else "HTTP 401")
+            if not withheld:
+                bus.emit("auth-required", feed_id)
+            return result
+        except http.HttpError as error:
+            result.error = str(error)
+            self._refresh_failed(feed, result.error, error.detail)
+            return result
+        except NotAFeedError as error:
+            result.error = _("The podcast host's server sent a website, not a podcast.")
+            self._refresh_failed(feed, result.error, str(error))
+            return result
+        except FeedParseError as error:
+            result.error = _("The podcast host's server sent a broken podcast feed.")
+            self._refresh_failed(feed, result.error, str(error))
+            return result
+        with self.db.tx() as conn:
+            for page in pages:
+                result.new_ids += self._merge(conn, feed_id, page, first_fetch=False,
+                                              update_meta=page is pages[0])
+            self.db.update_feed(feed_id, conn=conn, etag=response.etag, last_modified=response.last_modified,
+                                last_refresh=now_s(), refresh_error="")
+        moved_to = parsed.new_feed_url or response.permanent_url
+        if moved_to and moved_to != feed.url:
+            self._move_feed(feed, moved_to)
+        if result.new_ids:
+            self._after_new_episodes(feed_id, result.new_ids)
+        return result
 
     def _refresh_failed(self, feed, reason, detail):
         self.db.update_feed(feed.id, refresh_error=reason)
@@ -425,38 +516,19 @@ class Library:
             }
             self.db.update_feed(feed_id, conn=conn, **values)
         rows = self.db.feed_episode_rows(conn, feed_id)
-        by_guid = {r["guid"]: r for r in rows if r["guid"]}
-        by_media = {r["media_url"]: r for r in rows if r["media_url"]}
-        by_title = {}
-        for r in rows:
-            by_title.setdefault(_norm_title(r["title"]), []).append(r)
-        prior_most_recent = max((r["pub_date"] for r in rows), default=0)
+        items = self._without_duplicates(feed, parsed.items)
+        saved = saved_episodes(items, rows)
+        # A date in the future is a mistake in the feed. As the most recent episode it would keep every normal one after
+        # it out of the inbox until that day.
+        now = now_s()
+        prior_most_recent = max((r["pub_date"] for r in rows if r["pub_date"] <= now), default=0)
         subscribed = feed.state == FEED_SUBSCRIBED
         action = feed.new_episodes_action if feed.new_episodes_action != ACTION_GLOBAL else self.global_new_action()
         if self._auto_download_enabled(feed):
             action = ACTION_INBOX
         new_ids, to_queue = [], []
-        seen_in_feed = set()
-        items = sorted(parsed.items, key=lambda i: i.pub_date or 0)
-        for item in items:
-            key = item.guid or item.media_url or _norm_title(item.title)
-            if key in seen_in_feed:
-                self.db.add_log("feed", feed_id, item.title, feed.url, False,
-                                _("The podcast host appears to have added the same episode twice."),
-                                f"GUID: {item.guid}\nURL: {item.media_url}")
-                continue
-            seen_in_feed.add(key)
-            existing = by_guid.get(item.guid) if item.guid else None
-            if existing is None and item.media_url:
-                existing = by_media.get(item.media_url)
-            if existing is None:
-                for candidate in by_title.get(_norm_title(item.title), []):
-                    same_day = abs((candidate["pub_date"] or 0) - (item.pub_date or 0)) < 86400 * 2
-                    durations = candidate["duration"] or 0, item.duration or 0
-                    similar = not all(durations) or abs(durations[0] - durations[1]) < max(durations) * 0.1 + 5000
-                    if same_day and similar and _norm_title(item.title):
-                        existing = candidate
-                        break
+        for place, item in enumerate(items):
+            existing = saved.get(place)
             if existing is not None:
                 updates = {
                     "title": item.title or existing["title"],
@@ -515,10 +587,6 @@ class Library:
                 "has_chapters": 1 if (item.psc_chapters or item.chapters_url) else 0,
             }
             episode_id = self.db.insert_episode(conn, values)
-            if item.guid:
-                by_guid[item.guid] = {"id": episode_id, **values}
-            if item.media_url:
-                by_media[item.media_url] = {"id": episode_id, **values}
             if not first_fetch:
                 new_ids.append(episode_id)
             if enqueue:
@@ -526,6 +594,25 @@ class Library:
         if to_queue:
             self._enqueue(conn, to_queue)
         return new_ids
+
+    def _without_duplicates(self, feed, items):
+        """The items of a feed, oldest first, without those that name an identifier or a file for the second time: the
+        first one counts, as in AntennaPod. The download log says so once, not with every refresh."""
+        kept, twice, names = [], [], set()
+        for item in sorted(items, key=lambda i: i.pub_date or 0):
+            own = {(kind, value) for kind, value in (("guid", item.guid), ("media", item.media_url)) if value}
+            own = own or {("title", _norm_title(item.title))}
+            if own & names:
+                twice.append(item)
+            else:
+                names |= own
+                kept.append(item)
+        if twice:
+            reason = _("The podcast host appears to have added the same episode twice.")
+            detail = "\n\n".join(f"{item.title}\nGUID: {item.guid}\nURL: {item.media_url}" for item in twice[:5])
+            if not self.db.in_log("feed", feed.id, reason, detail):
+                self.db.add_log("feed", feed.id, twice[0].title, feed.url, False, reason, detail)
+        return kept
 
     def _after_new_episodes(self, feed_id, new_ids):
         feed = self.db.get_feed(feed_id)
@@ -546,7 +633,8 @@ class Library:
                 feeds = [f for f in (self.db.get_feed(i) for i in feed_ids) if f is not None]
             if only_due:
                 interval = max(1, int(self.settings.get("refresh_interval_min") or 0)) * 60
-                feeds = [f for f in feeds if now_s() - (f.last_refresh or 0) >= interval - 60]
+                # A time ahead of the clock (it was wrong for a while) counts as long ago.
+                feeds = [f for f in feeds if not 0 <= now_s() - (f.last_refresh or 0) < interval - 60]
             total = len(feeds)
             bus.emit("refresh-state", True, 0, total)
             results = []
@@ -626,41 +714,100 @@ class Library:
             result.error = _("The folder does not exist any more.")
             self._refresh_failed(feed, result.error, str(folder))
             return result
-        files = sorted(p for p in folder.rglob("*") if p.is_file()
-                       and p.suffix.lower() in AUDIO_EXTENSIONS + VIDEO_EXTENSIONS)
+        files, unwritable, blocked = self._media_files(folder)
         cover = next((p for p in folder.iterdir() if p.is_file() and p.stem.lower() in ("cover", "folder", "front")
-                      and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")), None)
+                      and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp") and _writable_name(p)), None)
+        problem = detail = ""
         with self.db.tx() as conn:
             rows = {r["guid"]: r for r in self.db.feed_episode_rows(conn, feed.id)}
-            listed = set()
-            for path in files:
-                guid = str(path.relative_to(folder))
-                listed.add(guid)
+            for guid, (path, stat) in files.items():
                 row = rows.get(guid)
+                changed_at = int(stat.st_mtime) if stat.st_mtime >= 1 else now_s()  # 0 would mean "not downloaded"
                 if row is not None:
                     # The folder says where an episode's file is, not the database: an import forgets the files of
                     # folders, and a library from elsewhere can name any.
                     if row["file_path"] != str(path) or row["media_url"] != path.as_uri() or not row["downloaded_at"]:
                         self.db.update_episode(row["id"], conn=conn, file_path=str(path), media_url=path.as_uri(),
-                                               downloaded_at=int(path.stat().st_mtime) or now_s())
+                                               downloaded_at=changed_at)
                     continue
-                stat = path.stat()
                 episode_id = self.db.insert_episode(conn, {
-                    "feed_id": feed.id, "guid": guid, "title": path.stem, "pub_date": int(stat.st_mtime),
+                    "feed_id": feed.id, "guid": guid, "title": path.stem, "pub_date": changed_at,
                     "media_url": path.as_uri(), "media_type": "video/*" if path.suffix.lower() in VIDEO_EXTENSIONS
                     else "audio/*", "media_size": stat.st_size, "file_path": str(path),
-                    "downloaded_at": int(stat.st_mtime), "state": UNPLAYED,
+                    "downloaded_at": changed_at, "state": UNPLAYED,
                 })
                 result.new_ids.append(episode_id)
-            gone = [r["id"] for g, r in rows.items() if g not in listed]
-            if gone:
-                placeholders = ",".join("?" * len(gone))
-                conn.execute(f"DELETE FROM episodes WHERE id IN ({placeholders})", gone)
-            self.db.update_feed(feed.id, conn=conn, last_refresh=now_s(), refresh_error="",
+            gone = {guid: row["id"] for guid, row in rows.items() if guid not in files}
+            away = self._out_of_reach(feed.id, folder, files, gone, blocked)
+            if away:
+                # The files will be back with the drive. Without their episodes, positions and favorites would not.
+                problem = _("Files of this folder cannot be reached right now, for example because a drive is not "
+                            "connected. Their episodes stay.")
+                detail = "\n".join(sorted(away)[:20])
+            elif unwritable:
+                problem = ngettext("{n} file has a name that is not valid text (UTF-8). Rename it to use it here.",
+                                   "{n} files have names that are not valid text (UTF-8). Rename them to use them here.",
+                                   len(unwritable)).format(n=len(unwritable))
+                detail = "\n".join(unwritable[:20])
+            conn.executemany("DELETE FROM episodes WHERE id = ?",
+                             [(episode_id,) for guid, episode_id in gone.items() if guid not in away])
+            self.db.update_feed(feed.id, conn=conn, last_refresh=now_s(), refresh_error=problem,
                                 image_url=cover.as_uri() if cover else "")
+        if problem and problem != feed.refresh_error:
+            self._refresh_failed(feed, problem, detail)
         if result.new_ids:
             self._changed(result.new_ids)
         return result
+
+    @staticmethod
+    def _media_files(folder):
+        """The audio and video files in a folder and the ones below it: {path inside the folder: (path, its stat)}; the
+        names of those that are no text (bytes that are not UTF-8), which no database takes; and the paths inside the
+        folder of what is there but cannot be read: folders, files, links that lead nowhere."""
+        files, unwritable, blocked = {}, [], []
+        for place, _folders, names in os.walk(folder, onerror=lambda error: blocked.append(
+                os.path.relpath(error.filename, folder))):
+            for name in names:
+                path = Path(place, name)
+                if path.suffix.lower() not in AUDIO_EXTENSIONS + VIDEO_EXTENSIONS:
+                    continue
+                if not _writable_name(path):
+                    unwritable.append(os.fsencode(name).decode("utf-8", "replace"))
+                    continue
+                guid = str(path.relative_to(folder))
+                try:
+                    info = path.stat()
+                except OSError:
+                    blocked.append(guid)
+                    continue
+                if stat_module.S_ISREG(info.st_mode):
+                    files[guid] = (path, info)
+        return dict(sorted(files.items())), sorted(unwritable), ["" if place == "." else place for place in blocked]
+
+    def _out_of_reach(self, feed_id, folder, files, gone, blocked):
+        """Which of the episodes whose files are `gone` have files that still exist, as far as anyone can tell. A drive
+        that is not connected leaves an empty folder behind, which looks as if all its files had been deleted; so
+        where drives are mounted in a podcast's folder is noted while they are. What is `blocked` cannot be read. And
+        without a note (a podcast from before), a folder with nothing left in it says nothing for sure."""
+        noted = self.db.get_here("mounts", feed_id)
+        try:
+            known = None if noted is None else [str(place) for place in json.loads(noted)]
+        except (ValueError, TypeError):
+            known = None
+        missing = [place for place in known or [] if not os.path.ismount(folder / place)]
+        if known is None and not files:
+            missing = [""]
+
+        def below(guid, place):
+            return not place or guid == place or guid.startswith(place + os.sep)
+
+        away = {guid for guid in gone for place in missing + blocked if below(guid, place)}
+        if files or known is not None:
+            places = {str(parent) for guid in files for parent in Path(guid).parents}
+            mounts = {"" if place == "." else place for place in places if os.path.ismount(folder / place)}
+            mounts |= {place for place in missing if any(below(guid, place) for guid in away)}
+            self.db.set_here("mounts", feed_id, json.dumps(sorted(mounts)))
+        return away
 
     # ------------------------------------------------------------ podcast settings
 
@@ -771,13 +918,13 @@ class Library:
         episode = self.db.get_episode(episode_id, full=False)
         if episode is None:
             return
-        values = {"position": max(0, int(position_ms))}
+        values = {"position": clamp_ms(position_ms)}
         if listened_ms > 0 or values["position"] != episode.position:
             # Heard or moved just now (not merely saved on quitting): like AntennaPod, an episode is in the
             # history as soon as it is played. Sync compares this time with other devices'.
             values.update(last_played=now_ms(), completed_at=now_s())
-        if duration_ms and duration_ms > 0:
-            values["duration"] = int(duration_ms)
+        if clamp_ms(duration_ms):
+            values["duration"] = clamp_ms(duration_ms)
         if listened_ms > 0:
             values["played_duration"] = episode.played_duration + int(listened_ms)
         if episode.state == NEW:
@@ -974,6 +1121,19 @@ class Library:
             self.remove_from_inbox(ids)
         return count
 
+    def cancel_download(self, episode_id):
+        """The user does not want this download: automatic download does not start it again either."""
+        if self.downloads is None or not self.downloads.cancel(episode_id):
+            return
+        self.db.update_episode(episode_id, auto_download=0)
+        bus.emit("episodes-changed", {episode_id})
+
+    def _discard_partials(self, podcast, ids):
+        """Deletes what arrived of unfinished downloads of these episodes, in the folder of their podcast."""
+        remove_partials(podcast, ids)
+        for episode_id in set(ids) & set(self.db.here_ids("part")):
+            self.db.forget_here("part", episode_id)
+
     def download_finished(self, episode_id, path, size, manual=True):
         episode = self.db.get_episode(episode_id, full=False)
         if episode is None:
@@ -982,8 +1142,9 @@ class Library:
             except OSError:
                 pass
             return
+        # As in AntennaPod, an episode is downloaded automatically once: after that, it was the user who deleted it.
         self.db.update_episode(episode_id, file_path=str(path), downloaded_at=now_s(), media_size=size or
-                               episode.media_size, download_failures=0)
+                               episode.media_size, download_failures=0, auto_download=0)
         self.db.add_log("media", episode_id, episode.title, episode.media_url, True)
         episode.file_path, episode.downloaded_at = str(path), now_s()
         self.sync_action(episode, "download")
@@ -1010,16 +1171,12 @@ class Library:
     def _remove_file(self, episode):
         """Deletes the file of a download, but only a file in the download folder (config.is_download): the
         database names it, and an imported backup could name any of the user's files. Returns False when such a
-        file stays where it is. The file is deleted relative to its opened folder (config.remove_download), so a
-        link put into the download folder meanwhile cannot lead the deletion elsewhere."""
+        file stays where it is; raises OSError when a download could not be deleted. The file is deleted relative to
+        its opened folder (config.remove_download), so a link put into the download folder meanwhile cannot lead the
+        deletion elsewhere."""
         if not episode.file_path or episode.is_local:
             return True
-        try:
-            if not remove_download(episode.file_path):
-                return not os.path.lexists(episode.file_path)
-        except OSError as error:
-            bus.emit("message", str(error), "error")
-        return True
+        return remove_download(episode.file_path) or not os.path.lexists(episode.file_path)
 
     def delete_downloads(self, ids, quiet=False, stop_player=True, local_files=False):
         """Delete downloaded files. Files in local folders are the user's own: they go to the trash, and only
@@ -1036,9 +1193,13 @@ class Library:
                     continue
                 self.db.execute("DELETE FROM episodes WHERE id = ?", (episode.id,))
             else:
-                if not self._remove_file(episode):
-                    kept.append(episode.file_path)
-                self.db.update_episode(episode.id, file_path="", downloaded_at=0)
+                try:
+                    if not self._remove_file(episode):
+                        kept.append(episode.file_path)
+                except OSError as error:  # still there, and still a download: it can be deleted another time
+                    bus.emit("message", str(error), "error")
+                    continue
+                self.db.update_episode(episode.id, file_path="", downloaded_at=0, auto_download=0)
                 self.sync_action(episode, "delete")
             deleted.append(episode.id)
         if kept and not quiet:
@@ -1130,7 +1291,7 @@ class Library:
         if not candidates:
             return 0
         cache = int(self.settings.get("episode_cache") or -1)
-        downloaded = self.db.count_episodes(("downloaded",)) + len(self.downloads.active_ids())
+        downloaded = self._count_downloads() + len(self.downloads.active_ids())
         deleted = self.cleanup(len(candidates))
         if cache == -1 or cache >= downloaded + len(candidates):
             space = len(candidates)
@@ -1142,21 +1303,26 @@ class Library:
                 started += 1
         return started
 
+    def _count_downloads(self):
+        """Downloads, without the files of folders the user added: those take no room the episode limit is about."""
+        return self.db.count_episodes(("downloaded",), extra="substr(f.url, 1, ?) != ?",
+                                      params=[len(LOCAL_PREFIX), LOCAL_PREFIX])
+
     def cleanup(self, room_needed=0):
-        """AntennaPod's episode cleanup algorithms. Returns the number of deleted downloads."""
+        """AntennaPod's episode cleanup algorithms. Returns the number of deleted downloads. Files in folders the user
+        added are not among them: they count as no download, so deleting them would make no room."""
         value = int(self.settings.get("episode_cleanup"))
         cache = int(self.settings.get("episode_cache") or -1)
         if value == -2 or cache == -1:
             return 0
-        downloaded_count = self.db.count_episodes(("downloaded",))
+        downloaded_count = self._count_downloads()
         needed = downloaded_count + room_needed - cache if downloaded_count + room_needed >= cache else 0
         if needed <= 0:
             return 0
-        allow_local = bool(self.settings.get("auto_delete_local"))
         current = self.current_episode_id()
         candidates = []
         for episode in self.db.get_episodes(("downloaded",), sort="date_asc"):
-            if episode.id == current or episode.favorite or (episode.is_local and not allow_local):
+            if episode.id == current or episode.favorite or episode.is_local:
                 continue
             if value == -3:
                 candidates.append(episode)
@@ -1171,10 +1337,7 @@ class Library:
                     candidates.append(episode)
         if value >= 0:
             candidates.sort(key=lambda e: (e.last_played // 1000) or e.completed_at)
-        victims = candidates[:needed]
-        if victims:
-            self.delete_downloads([e.id for e in victims], quiet=True)
-        return len(victims)
+        return self.delete_downloads([e.id for e in candidates[:needed]], quiet=True)
 
     # ------------------------------------------------------------ chapters
 
@@ -1249,10 +1412,19 @@ class Library:
     def move_downloads(self, new_dir):
         """Move every downloaded file into a new downloads folder. The new folder may be one that other accounts
         write too: files move from and into opened folders, never onto something that is there and never through
-        a symbolic link (config.move_into)."""
+        a symbolic link (config.move_into). Returns how many moved; says so when some could not. ValueError (with a
+        text for the user) while something is downloaded: it would end up in the old folder."""
+        if self.downloads is None:
+            return self._move_downloads(new_dir)
+        with self.downloads.held() as free:
+            if not free:
+                raise ValueError(_("Wait until the running downloads are finished, or cancel them."))
+            return self._move_downloads(new_dir)
+
+    def _move_downloads(self, new_dir):
         new_dir = Path(new_dir).expanduser()
         new_dir.mkdir(parents=True, exist_ok=True)
-        moved = 0
+        moved, stayed = 0, []
         for episode in self.db.get_episodes(("downloaded",)):
             if episode.is_local:
                 continue
@@ -1261,20 +1433,30 @@ class Library:
                 if download is None:
                     continue  # files elsewhere are not omaPOD's to move (see _remove_file)
                 source_fd, name = download
+                target_fd = None
                 try:
                     target_fd = open_podcast_folder(podcast, create=True, root=new_dir)
-                except OSError:
-                    continue  # a link or a file has the podcast's name there: the download stays where it is
-                try:
                     if os.path.sameopenfile(source_fd, target_fd):
                         continue  # the same folder
                     new_name = move_into(source_fd, name, target_fd)
-                except OSError:
+                except OSError:  # no room or no right there, or a link or a file has the podcast's name
+                    if os.path.lexists(episode.file_path):
+                        stayed.append(episode.file_path)
                     continue
                 finally:
-                    os.close(target_fd)
+                    if target_fd is not None:
+                        os.close(target_fd)
             self.db.update_episode(episode.id, file_path=str(new_dir / podcast / new_name))
             moved += 1
+        for episode in self.db.get_episodes_by_ids(self.db.here_ids("part")):
+            # The start of a download is not worth moving; it begins anew in the new folder.
+            feed = self.db.get_feed(episode.feed_id)
+            self._discard_partials(self.feed_folder(feed).name, [episode.id])
         self.settings.set("downloads_dir", str(new_dir))
         bus.emit("downloads-changed")
+        if stayed:
+            bus.emit("message", ngettext(
+                "{file} could not be moved. It stays where it was, and omaPOD no longer deletes it.",
+                "{n} files could not be moved. They stay where they were, and omaPOD no longer deletes them.",
+                len(stayed)).format(file=os.path.basename(stayed[0]), n=len(stayed)), "error")
         return moved

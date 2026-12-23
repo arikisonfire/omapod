@@ -21,7 +21,7 @@ from ..models import LOCAL_PREFIX
 from ..sync.providers import (GpodderNet, Nextcloud, NextcloudLoginFlow, PlainHttpOnly, SyncError,
                               UntrustedCertificate, host_of, normalize_host)
 from ..sync.service import default_device_id
-from ..util import fmt_datetime, fmt_speed, web_url
+from ..util import clip, fmt_datetime, fmt_speed, parse_speeds, web_url
 from .dialogs import _combo_row, ask_sync_account, password_hash
 from .widgets.common import label, text_row
 
@@ -193,6 +193,13 @@ def prepare_import(path, known=()):
     return None
 
 
+def _set_applied(row, text):
+    """Fills an entry row with an apply button; the button is for what the user typed."""
+    row.set_show_apply_button(False)
+    row.set_text(text)
+    row.set_show_apply_button(True)
+
+
 def restart_app(app):
     """Quit; __main__ starts omaPOD again once run() has returned."""
     app.restart_requested = True
@@ -294,21 +301,18 @@ class Preferences(Adw.PreferencesDialog):
         control = Adw.PreferencesGroup(title=_("Playback control"))
         self._spin(control, "fast_forward_secs", _("Fast-forward skip time"), 5, 300, 5, _("Seconds"))
         self._spin(control, "rewind_secs", _("Rewind skip time"), 5, 300, 5, _("Seconds"))
-        presets = Adw.EntryRow(title=_("Playback speed presets"),
-                               text=", ".join(fmt_speed(s).rstrip("×") for s in self.settings.get("speed_presets")))
-        presets.set_show_apply_button(True)
+        presets = Adw.EntryRow(title=_("Playback speed presets"))
+
+        def show_presets(row):
+            _set_applied(row, ", ".join(fmt_speed(s).rstrip("×") for s in self.settings.get("speed_presets")))
 
         def apply_presets(row):
-            values = []
-            for part in row.get_text().replace(";", ",").split(","):
-                try:
-                    value = float(part.strip().rstrip("x×").replace(" ", ""))
-                except ValueError:
-                    continue
-                if 0.25 <= value <= 4:
-                    values.append(round(value, 2))
-            if values:
-                self.settings.set("speed_presets", sorted(set(values)))
+            speeds = parse_speeds(row.get_text())
+            if speeds:
+                self.settings.set("speed_presets", speeds)
+            show_presets(row)  # what was understood
+
+        show_presets(presets)
 
         presets.connect("apply", apply_presets)
         control.add(presets)
@@ -390,10 +394,19 @@ class Preferences(Adw.PreferencesDialog):
         kind = _combo_row(_("Type"), None, [("direct", _("Direct")), ("http", "HTTP")], current.get("type", "direct"),
                           lambda v: store("type", v))
         proxy.add(kind)
+
+        def apply_port(row):
+            text = row.get_text().strip()
+            if text and not (re.fullmatch(r"[0-9]{1,5}", text) and 0 < int(text) < 65536):
+                self.toast(_("A port is a number from 1 to 65535."))
+                _set_applied(row, str((settings.get("proxy") or {}).get("port") or ""))
+                return
+            store("port", int(text or 0))
+
         for key, title in (("host", _("Host")), ("port", _("Port")), ("username", _("Username"))):
             row = Adw.EntryRow(title=title, text=str(current.get(key) or ""))
             row.set_show_apply_button(True)
-            row.connect("apply", lambda r, k=key: store(k, int(r.get_text() or 0) if k == "port" else r.get_text()))
+            row.connect("apply", apply_port if key == "port" else lambda r, k=key: store(k, r.get_text()))
             proxy.add(row)
         secrets = self.app.credentials
         password = Adw.PasswordEntryRow(title=_("Password"), text=secrets.get("proxy").get("password") or "")
@@ -475,8 +488,11 @@ class Preferences(Adw.PreferencesDialog):
         enable = Adw.SwitchRow(title=_("Enable"), active=bool(self.settings.get("parental_enabled")))
         enable.connect("notify::active", self._on_parental)
         parental.add(enable)
-        self._switch(parental, "parental_require_subscribe", _("Restrict subscribing"),
-                     _("Ask for the parental control password when subscribing to new podcasts"))
+        restrict = Adw.SwitchRow(title=_("Restrict subscribing"),
+                                 subtitle=_("Ask for the parental control password when subscribing to new podcasts"),
+                                 active=bool(self.settings.get("parental_require_subscribe")))
+        restrict.connect("notify::active", self._on_restrict)
+        parental.add(restrict)
         page.add(parental)
         stats = Adw.PreferencesGroup(title=_("Statistics"))
         reset = Adw.ActionRow(title=_("Reset statistics data"), activatable=True)
@@ -585,24 +601,14 @@ class Preferences(Adw.PreferencesDialog):
             GLib.idle_add(lambda: (self._build_sync(), False)[1])
 
     def _finish_login(self, provider, server, username, password, device_id="", cert_sha256=""):
-        self.app.credentials.set("sync", {"provider": provider, "server": server, "username": username,
-                                          "password": password, "device_id": device_id, "cert_sha256": cert_sha256})
-        self.settings.update({"sync_provider": provider, "sync_last_subscriptions": 0, "sync_last_actions": 0,
-                              "sync_last_error": "", "sync_last_success": None, "mirror_downloads_ready": False,
-                              "remote_downloads_ready": False, "remote_downloads_seen": False,
-                              **SHARED_SYNC_RESET})
-        self.app.db.sync_clear()
+        self.app.sync.set_account({"provider": provider, "server": server, "username": username,
+                                   "password": password, "device_id": device_id, "cert_sha256": cert_sha256})
         self.toast(_("Logged in. The first synchronization starts now."))
         self.app.sync_now()
         self._build_sync()
 
     def _logout(self):
-        self.app.credentials.set("sync", None)
-        self.settings.update({"sync_provider": "", "sync_last_subscriptions": 0, "sync_last_actions": 0,
-                              "sync_last_attempt": 0, "sync_last_success": None, "sync_last_error": "",
-                              "mirror_downloads_ready": False, "remote_downloads_ready": False,
-                              "remote_downloads_seen": False, **SHARED_SYNC_RESET})
-        self.app.db.sync_clear()
+        self.app.sync.set_account(None)
         self.toast(_("Logout was successful"))
         self._build_sync()
 
@@ -665,14 +671,15 @@ class Preferences(Adw.PreferencesDialog):
                 deadline = time.monotonic() + 600  # Nextcloud keeps a login open for 20 minutes
                 while True:
                     time.sleep(2)
-                    if state["cancelled"]:
-                        return
-                    if time.monotonic() > deadline:
-                        raise SyncError(_("The login timed out. Please try again."))
-                    result = flow.poll()
+                    cancelled = state["cancelled"]
+                    result = flow.poll()  # also once after Cancel: access granted by then is given back (done)
                     if result:
                         GLib.idle_add(done, result)
                         return
+                    if cancelled:
+                        return
+                    if time.monotonic() > deadline:
+                        raise SyncError(_("The login timed out. Please try again."))
             except UntrustedCertificate as error:
                 GLib.idle_add(untrusted, error)
             except PlainHttpOnly as error:
@@ -700,9 +707,6 @@ class Preferences(Adw.PreferencesDialog):
             return False
 
         def done(result):
-            if state["cancelled"]:
-                return False
-            waiting.close()
             server, login, app_password = (str(part) for part in result)
 
             def forget():
@@ -711,6 +715,10 @@ class Preferences(Adw.PreferencesDialog):
 
                 run_in_thread(Nextcloud(server, login, app_password, flow.cert_sha256).revoke)
 
+            if state["cancelled"]:
+                forget()
+                return False
+            waiting.close()
             # Nothing is stored or sent before the user has seen whose account this is (ask_sync_account).
             ask_sync_account(self, login, host_of(server),
                              lambda: self._finish_login("nextcloud", server, login, app_password,
@@ -847,7 +855,8 @@ class Preferences(Adw.PreferencesDialog):
             group = None
             radios = []
             for device in devices:
-                radio = Gtk.CheckButton(label=f"{device['caption']} ({device['id']})")
+                radio = Gtk.CheckButton()
+                radio.set_child(label(f"{clip(device['caption'], 80)} ({clip(device['id'], 80)})"))
                 if group is None:
                     group = radio
                 else:
@@ -913,7 +922,7 @@ class Preferences(Adw.PreferencesDialog):
                 try:
                     callback(path)
                     self.toast(_("Export successful"))
-                except OSError as error:
+                except (OSError, sqlite3.Error) as error:
                     self.toast(_("Export error: {error}").format(error=error), 6)
 
         dialog.save(self.app.window, None, done)
@@ -1011,26 +1020,44 @@ class Preferences(Adw.PreferencesDialog):
             if folder is None:
                 return
             path = folder.get_path()
-
-            def work():
-                return self.app.library.move_downloads(path)
-
+            if not path:  # a place the file dialog offers that is no folder of this computer
+                self.toast(_("Choose a folder on this computer."))
+                return
             from .app import run_in_thread
 
-            run_in_thread(work, lambda moved: (self.folder_row.set_subtitle(path), self.toast(
-                ngettext("{n} download moved", "{n} downloads moved", moved).format(n=moved))))
+            run_in_thread(lambda: self.app.library.move_downloads(path), lambda moved: (
+                self.folder_row.set_subtitle(path),
+                self.toast(ngettext("{n} download moved", "{n} downloads moved", moved).format(n=moved))),
+                lambda error: self.toast(str(error), 6))
 
         dialog.select_folder(self.app.window, None, done)
 
     # ------------------------------------------------------------ misc
 
+    def _off_with_password(self, row, key):
+        """Switches a parental control off once its password was entered, and until then shows it as on."""
+        from .dialogs import check_parental
+
+        def off():
+            self.settings.set(key, False)
+            row.set_active(False)
+
+        check_parental(self.app, off, self.toast)
+        row.set_active(True)
+
+    def _on_restrict(self, row, _pspec):
+        on = row.get_active()
+        if on == bool(self.settings.get("parental_require_subscribe")):
+            return
+        if on or not self.settings.get("parental_enabled"):
+            self.settings.set("parental_require_subscribe", on)
+        else:
+            self._off_with_password(row, "parental_require_subscribe")
+
     def _on_parental(self, row, _pspec):
         if not row.get_active():
             if self.settings.get("parental_enabled"):
-                from .dialogs import check_parental
-
-                check_parental(self.app, lambda: self.settings.set("parental_enabled", False))
-                row.set_active(True)
+                self._off_with_password(row, "parental_enabled")
             return
         if self.settings.get("parental_enabled"):
             return

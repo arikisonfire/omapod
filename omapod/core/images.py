@@ -87,7 +87,7 @@ class ImageCache:
         self.limit = limit
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="images")
         self._lock = threading.Lock()
-        self._inflight = {}
+        self._inflight = {}  # url -> {size: callbacks}: one worker makes all sizes of a picture from one download
         self._failed = {}  # url -> when; tried again after FAILED_RETRY_S (the network may be back)
         self._used = set()  # files marked as used (newer modification time) in this run
         self._written = 0  # bytes since the last trim
@@ -197,52 +197,64 @@ class ImageCache:
             if callback:
                 callback(cached)
             return cached
-        key = (url, size)
         with self._lock:
-            if time.monotonic() - self._failed.get(url, -FAILED_RETRY_S) < FAILED_RETRY_S:
-                if callback:
-                    callback(None)
-                return None
-            waiters = self._inflight.get(key)
-            if waiters is not None:
-                if callback:
-                    waiters.append(callback)
-                return None
-            self._inflight[key] = [callback] if callback else []
-        self._pool.submit(self._work, url, size)
+            failed = time.monotonic() - self._failed.get(url, -FAILED_RETRY_S) < FAILED_RETRY_S
+            if not failed:
+                sizes = self._inflight.get(url)
+                if sizes is None:
+                    sizes = self._inflight[url] = {}
+                    self._pool.submit(self._work, url)
+                sizes.setdefault(size, []).append(callback)
+        if failed and callback:
+            callback(None)
         return None
 
-    def _work(self, url, size):
-        path = None
-        try:
-            source = self._local_path(url)
-            if source == "":
-                raise ValueError("a local picture outside the folders the user added")
-            if source is None:
-                original = self._original(url)
-                if original.exists():
-                    self._use(original)
-                else:
-                    response = http.request(url, timeout=30, max_bytes=20 * 1024 * 1024)
-                    tmp = original.with_suffix(".part")
-                    tmp.write_bytes(response.body)
-                    os.replace(tmp, original)
-                    self._wrote(len(response.body))
-                source = str(original)
-            path = self._render(source, url, size)
-            self._wrote(os.path.getsize(path))
-        except Exception:
+    def _work(self, url):
+        source = None
+        while True:
             with self._lock:
-                self._failed[url] = time.monotonic()
+                sizes = self._inflight[url]
+                if not sizes:
+                    del self._inflight[url]
+                    return
+                size = next(iter(sizes))
             path = None
-        with self._lock:
-            waiters = self._inflight.pop((url, size), [])
-        for waiter in waiters:
-            if waiter:
+            try:
+                source = source or self._source(url)
+                path = self._render(source, url, size)
+                self._wrote(os.path.getsize(path))
+            except Exception:  # the other sizes would fail like this one
+                with self._lock:
+                    self._failed[url] = time.monotonic()
+            with self._lock:
+                done = [size] if path else list(sizes)
+                waiters = [waiter for made in done for waiter in sizes.pop(made) if waiter]
+            for waiter in waiters:
                 try:
                     waiter(path)
                 except Exception:
                     pass
+
+    def _source(self, url):
+        """The file with the original picture, downloaded if it is not here yet."""
+        source = self._local_path(url)
+        if source == "":
+            raise ValueError("a local picture outside the folders the user added")
+        if source is None:
+            source = self._original(url)
+            if source.exists():
+                self._use(source)
+            else:
+                response = http.request(url, timeout=30, max_bytes=20 * 1024 * 1024)
+                tmp = source.with_suffix(f".{os.getpid()}.part")
+                tmp.write_bytes(response.body)
+                if not image_size(tmp):
+                    # The login page of a hotel's network, say. Kept, it would be this cover from now on.
+                    tmp.unlink()
+                    raise ValueError("no picture")
+                os.replace(tmp, source)
+                self._wrote(len(response.body))
+        return str(source)
 
     def _render(self, source, url, size):
         target = self.thumb_path(url, size)
@@ -264,7 +276,7 @@ class ImageCache:
             pixbuf = pixbuf.new_subpixbuf((width - side) // 2, (height - side) // 2, side, side)
         if side > size:
             pixbuf = pixbuf.scale_simple(size, size, GdkPixbuf.InterpType.BILINEAR)
-        tmp = target.with_suffix(".tmp")
+        tmp = target.with_suffix(f".{os.getpid()}.tmp")
         pixbuf.savev(str(tmp), "png", [], [])
         os.replace(tmp, target)
         return str(target)

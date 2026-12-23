@@ -1,17 +1,21 @@
 """Add podcast: directory search, discover, RSS address, OPML import and local folders."""
 
 import locale
+import re
 import threading
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
 from ...feeds.opml import parse_opml
 from ...i18n import _, ngettext
-from ...net import http, search
-from ..widgets.common import Cover, Debouncer, label
+from ...net import search
+from ...util import plain_address
+from ..dialogs import allow_subscribing
+from ..widgets.common import Cover, clear_box, label
 from .base import BasePage
 
-MAX_OPML_BYTES = 64 * 1024 * 1024  # as much as a feed may have
+MAX_OPML_BYTES = 16 * 1024 * 1024  # some 100,000 podcasts
+MAX_OPML_CHOICE = 5000  # podcasts in the import dialog, which has a row for each
 
 COUNTRIES = ["us", "gb", "de", "at", "ch", "fr", "nl", "es", "it", "se", "dk", "no", "fi", "pl", "ie", "ca", "au",
              "nz", "br", "mx", "jp", "in"]
@@ -43,7 +47,7 @@ class ResultRow(Gtk.Box):
 class AddPage(BasePage):
     def __init__(self, ctx):
         super().__init__(ctx, _("Add podcast"), "add")
-        self._search_token = 0
+        self._search_token = self._discover_token = 0
         settings = ctx.settings
         scrolled = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -140,7 +144,7 @@ class AddPage(BasePage):
         query = self.entry.get_text().strip()
         if not query:
             return
-        if query.lower().startswith(("http://", "https://", "feed://", "podcast://", "itpc://")):
+        if re.match(r"(?i)(https?|podcast|itpc|pcast|feed|antennapod-subscribe)://", query):
             self.ctx.subscribe_from_uri(query)
             return
         provider = list(search.PROVIDERS)[self.provider.get_selected()]
@@ -153,8 +157,8 @@ class AddPage(BasePage):
             try:
                 results = search.search(provider, query)
                 error = None
-            except (http.HttpError, ValueError, KeyError) as exc:
-                results, error = [], str(exc)
+            except Exception as exc:  # anything uncaught would leave the page searching forever
+                results, error = [], str(exc) or exc.__class__.__name__
             GLib.idle_add(self._show_results, token, results, error, provider)
 
         threading.Thread(target=work, daemon=True).start()
@@ -163,11 +167,7 @@ class AddPage(BasePage):
         if token != self._search_token:
             return False
         self.spinner.set_visible(False)
-        child = self.results.get_first_child()
-        while child is not None:
-            following = child.get_next_sibling()
-            self.results.remove(child)
-            child = following
+        clear_box(self.results)
         if error:
             self.status.set_text(error)
             self.status.set_visible(True)
@@ -188,11 +188,9 @@ class AddPage(BasePage):
 
     def _load_discover(self):
         self._discover_loaded = True
-        child = self.discover.get_first_child()
-        while child is not None:
-            following = child.get_next_sibling()
-            self.discover.remove(child)
-            child = following
+        self._discover_token += 1  # the answer for another country, still on its way, comes too late
+        token = self._discover_token
+        clear_box(self.discover)
         hidden = self.ctx.settings.get("discover_hidden")
         self.discover_note.set_text(_("You selected to hide suggestions.") if hidden
                                     else _("Suggestions by Apple Podcasts"))
@@ -204,15 +202,18 @@ class AddPage(BasePage):
 
         def work():
             try:
-                results = search.top_podcasts(country, 24, subscribed)
-            except (http.HttpError, ValueError, KeyError) as exc:
-                GLib.idle_add(lambda message=str(exc): (self.discover_note.set_text(message), False)[1])
-                return
-            GLib.idle_add(self._show_discover, results)
+                results, error = search.top_podcasts(country, 24, subscribed), ""
+            except Exception as exc:
+                results, error = [], str(exc) or exc.__class__.__name__
+            GLib.idle_add(self._show_discover, token, results, error)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _show_discover(self, results):
+    def _show_discover(self, token, results, error=""):
+        if token != self._discover_token:
+            return False
+        if error:
+            self.discover_note.set_text(error)
         for result in results:
             tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, css_classes=["omp-tile"])
             tile.result = result
@@ -258,9 +259,13 @@ class AddPage(BasePage):
                 return
             if folder is None:
                 return
+            path = folder.get_path()
+            if not path:  # a place the file dialog offers that is no folder of this computer
+                self.ctx.toast(_("Choose a folder on this computer."))
+                return
             from ..app import run_in_thread
 
-            run_in_thread(lambda: self.ctx.library.add_local_folder(folder.get_path()),
+            run_in_thread(lambda: self.ctx.library.add_local_folder(path),
                           lambda feed_id: self.ctx.show_feed(feed_id),
                           lambda error: self.ctx.toast(str(error)))
 
@@ -280,23 +285,29 @@ def read_opml_file(path):
 
 
 def import_opml_file(ctx, path):
-    try:
-        entries = read_opml_file(path)
-    except (OSError, ValueError, Exception):
-        ctx.toast(_("An error has occurred while reading the file. Make sure that it is a valid OPML file."), 6)
-        return
+    """Reads the file, which takes a moment for a large one, and asks which of its podcasts to subscribe to."""
+    from ..app import run_in_thread
+
+    run_in_thread(lambda: read_opml_file(path), lambda entries: _choose_podcasts(ctx, entries), lambda _error: ctx.toast(
+        _("An error has occurred while reading the file. Make sure that it is a valid OPML file."), 6))
+
+
+def _choose_podcasts(ctx, entries):
     known = {f.url for f in ctx.db.get_feeds(with_counts=False)}
-    entries = [e for e in entries if e["url"] not in known]
+    entries = [e for e in entries if plain_address(e["url"]) not in known]
     if not entries:
         ctx.toast(_("You are already subscribed to every podcast in this file."))
         return
-    dialog = Adw.AlertDialog(heading=_("OPML import"),
-                             body=ngettext("Subscribe to {n} podcast?", "Subscribe to {n} podcasts?",
-                                           len(entries)).format(n=len(entries)))
+    body = ngettext("Subscribe to {n} podcast?", "Subscribe to {n} podcasts?", len(entries)).format(n=len(entries))
+    if len(entries) > MAX_OPML_CHOICE:
+        entries = entries[:MAX_OPML_CHOICE]
+        body = _("These are the first {n} podcasts in the file. Import it again for the others.").format(n=len(entries))
+    dialog = Adw.AlertDialog(heading=_("OPML import"), body=body)
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
     checks = []
     for entry in entries:
-        check = Gtk.CheckButton(label=entry["title"], active=True)
+        check = Gtk.CheckButton(active=True)
+        check.set_child(label(entry["title"]))  # shortened to fit; the button's own label is as wide as its text
         checks.append((check, entry))
         box.append(check)
     scrolled = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, min_content_height=min(360, 28 * len(entries)))
@@ -307,26 +318,28 @@ def import_opml_file(ctx, path):
     dialog.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
 
     def on_response(_d, response):
-        if response != "ok":
-            return
         chosen = [entry for check, entry in checks if check.get_active()]
-        ctx.toast(ngettext("Importing {n} podcast…", "Importing {n} podcasts…", len(chosen)).format(n=len(chosen)))
-
-        def work():
-            failed = []
-            for entry in chosen:
-                try:
-                    ctx.library.subscribe_url(entry["url"])
-                except Exception:
-                    failed.append(entry["title"])
-            return failed
-
-        from ..app import run_in_thread
-
-        run_in_thread(work, lambda failed: ctx.toast(
-            _("Import done.") if not failed else ngettext("{n} podcast could not be added.",
-                                                          "{n} podcasts could not be added.",
-                                                          len(failed)).format(n=len(failed)), 6))
+        if response == "ok" and chosen:
+            allow_subscribing(ctx, lambda: _import_podcasts(ctx, chosen))
 
     dialog.connect("response", on_response)
     dialog.present(ctx.window)
+
+
+def _import_podcasts(ctx, chosen):
+    from ..app import run_in_thread
+
+    ctx.toast(ngettext("Importing {n} podcast…", "Importing {n} podcasts…", len(chosen)).format(n=len(chosen)))
+
+    def work():
+        failed = 0
+        for entry in chosen:
+            try:
+                ctx.library.subscribe_url(entry["url"])
+            except Exception:
+                failed += 1
+        return failed
+
+    run_in_thread(work, lambda failed: ctx.toast(
+        _("Import done.") if not failed else ngettext("{n} podcast could not be added.",
+                                                      "{n} podcasts could not be added.", failed).format(n=failed), 6))

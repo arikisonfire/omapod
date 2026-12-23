@@ -1,9 +1,11 @@
 """OPML import and export (subscription lists for other podcast apps)."""
 
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import format_datetime
 
+from ..util import clip, feed_address
 from .parser import _repair, _decode
 
 
@@ -11,7 +13,7 @@ def parse_opml(data):
     """Return [{'url', 'title', 'link'}] for every outline with an xmlUrl, nested ones included."""
     try:
         root = ET.fromstring(data if isinstance(data, bytes) else data.encode("utf-8"))
-    except ET.ParseError:
+    except (ET.ParseError, ValueError, LookupError):  # broken, or an encoding the parser does not know (parser.py)
         root = ET.fromstring(_repair(_decode(data)))
     result, seen = [], set()
     for outline in root.iter():
@@ -19,15 +21,14 @@ def parse_opml(data):
             continue
         attrs = {k.lower(): v for k, v in outline.attrib.items()}
         url = (attrs.get("xmlurl") or attrs.get("url") or "").strip()
-        if not url or not url.lower().startswith(("http://", "https://", "feed://")):
+        if not re.match(r"(?i)(https?://|feed:|podcast:|itpc:|pcast:)", url):
             continue
-        if url.lower().startswith("feed://"):
-            url = "https://" + url[7:]
-        if url in seen:
+        url = feed_address(url)
+        if not url or url in seen:
             continue
         seen.add(url)
-        result.append({"url": url, "title": attrs.get("title") or attrs.get("text") or url,
-                       "link": attrs.get("htmlurl") or ""})
+        title = " ".join((attrs.get("title") or attrs.get("text") or "").split())
+        result.append({"url": url, "title": clip(title or url), "link": attrs.get("htmlurl") or ""})
     return result
 
 

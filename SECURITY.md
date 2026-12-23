@@ -21,7 +21,7 @@ files that hold personal data or secrets with mode 0600.
 | Settings | `~/.config/omapod/settings.json` |
 | Secrets: sync login (Nextcloud app password or gpodder.net password, a trusted certificate's fingerprint), proxy password, Podcast Index API key | `~/.config/omapod/credentials.json` |
 | Downloads | `~/.local/share/omapod/episodes/` or the folder you chose |
-| Cover images (at most 300 MB, least recently used go first), mpv's log, Python's bytecode | `~/.cache/omapod/` |
+| Cover images (at most 300 MB, least recently used go first), Python's bytecode | `~/.cache/omapod/` |
 | The program itself, from the plugin marketplace (a git clone that `omarchy plugin update` updates) | `~/.config/omarchy/plugins/io.github.arikisonfire.pod/` |
 | Player state for the bar widget, control socket, lock file | `$XDG_RUNTIME_DIR/omapod/` |
 
@@ -33,19 +33,20 @@ a folder that other accounts can write, a link could have taken the name by then
 [Folders you share](#folders-you-share)). The database copy is made by SQLite inside omaPOD's own data folder
 and goes from there into that file.
 
-**Importing a database** replaces the library with a file that may come from anywhere. omaPOD first copies the
-file into its own data folder (only a regular file, not a pipe or a device) and works on that copy, so the
-file cannot change after the check, and SQLite neither trusts nor creates anything next to the file you chose.
-It reads the copy with SQLite's precautions for untrusted files and accepts it only if it passes the integrity
-check and holds nothing but tables and indexes (no triggers, views or virtual tables). Downloads it lists that
-are not in your download folder are forgotten, so the import cannot point omaPOD at your other files. If you
-chose a download folder of your own, which may hold other files too, the import keeps only the downloads your
-current library already has. Podcasts of local folders come along with their history, but not the permission
-to use their folders (see [Your files](#your-files)). What the imported library had waiting for its sync server,
-and what it remembered about your other devices, stays behind: sent from here, it could unsubscribe podcasts and
-move positions on those devices. A queue and favorites you share with other omaPOD computers are combined with
-theirs at the next synchronization, as on the first one. Addresses in the imported library lose a login written
-into them, like those of an older library (see [Logins in addresses](#logins-in-addresses)).
+**Importing a database** replaces the library with a file that may come from anywhere. omaPOD first copies the file
+into its own data folder (only a regular file, not a pipe or a device) and works on that copy, so the file cannot
+change after the check, and SQLite neither trusts nor creates anything next to the file you chose. It reads the copy
+with SQLite's precautions for untrusted files and accepts it only if it passes the integrity check and holds nothing
+but tables and indexes (no triggers, views or virtual tables). Downloads it lists that are not in your download
+folder are forgotten, so the import cannot point omaPOD at your other files. If you chose a download folder of your
+own, which may hold other files too, the import keeps only the downloads your current library already has. Podcasts
+of local folders come along with their history, but not the permission to use their folders (see [Your
+files](#your-files)). The library is replaced when omaPOD starts again, and only while no other omaPOD, such as the
+hourly refresh, has it open. What the imported library had waiting for its sync server, and what it remembered about
+your other devices, stays behind: sent from here, it could unsubscribe podcasts and move positions on those devices.
+A queue and favorites you share with other omaPOD computers are combined with theirs at the next synchronization, as
+on the first one. Addresses in the imported library lose a login written into them, like those of an older library
+(see [Logins in addresses](#logins-in-addresses)).
 
 ## Network connections
 
@@ -139,12 +140,15 @@ other device keeps its subscription until you unsubscribe there.
   longer than a name. The widget shows every text as plain text, loads no picture from the network and has no
   field to type into.
 - **mpv** plays for omaPOD. It gets a stream's address (with the podcast's login if the stream is on the
-  podcast's own server) through a control socket only your user can open, never as a program argument. It reads
-  what a server sends as a media file only (`--demuxer=lavf`), not as a playlist, an archive or a cue sheet:
-  left to itself, mpv would go on to play whatever addresses such an answer lists.
+  podcast's own server) over a connection that omaPOD hands it when it starts it: never as a program argument,
+  and with no socket in a folder that another program could open. When omaPOD ends, also in a crash, the
+  connection closes and mpv ends with it. It reads what a server sends as a media file only (`--demuxer=lavf`),
+  not as a playlist, an archive or a cue sheet: left to itself, mpv would go on to play whatever addresses such
+  an answer lists.
 - **The installer** makes omaPOD the app for `podcast://`, `itpc://`, `pcast://` and `antennapod-subscribe://`
   links unless you picked another app for them. `./install.sh --uninstall` takes that back and removes the
-  cache; your library stays.
+  cache; your library stays. A launcher or a timer with omaPOD's name that something else put there is neither
+  overwritten nor removed.
 
 ## Your files
 

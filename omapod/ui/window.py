@@ -367,7 +367,7 @@ class MainWindow(Adw.ApplicationWindow):
         ep_action("ep-details", ctx.show_episode)
         ep_action("ep-feed", lambda eid: ctx.show_feed(episode(eid).feed_id) if episode(eid) else None)
         ep_action("ep-download", lambda eid: lib.download([eid]))
-        ep_action("ep-cancel", lambda eid: ctx.downloads.cancel(eid))
+        ep_action("ep-cancel", lambda eid: ctx.library.cancel_download(eid))
         ep_action("ep-delete", lambda eid: ctx.delete_downloads([eid]))
         ep_action("ep-queue", lambda eid: (lib.add_to_queue([eid]), ctx.toast(_("Added to the queue"))))
         ep_action("ep-queue-front", lambda eid: lib.add_to_queue([eid], location="front"))

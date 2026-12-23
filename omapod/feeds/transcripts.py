@@ -1,11 +1,10 @@
 """Podcasting 2.0 transcripts: SRT, WebVTT, JSON, HTML and plain text."""
 
 import html
-import json
 import re
 from dataclasses import dataclass
 
-from ..util import breakable, parse_time_string, text_pieces
+from ..util import MAX_SECONDS, breakable, load_json, parse_time_string, text_pieces
 
 
 @dataclass
@@ -16,10 +15,10 @@ class Segment:
     text: str
 
 
-# Not starting inside a run of digits, and tags without "<" inside: either would let a line of digits or of
-# "<" take quadratic time.
+# Not starting inside a run of digits, tags without "<" inside, and a name that starts with something else than a
+# space: otherwise a line of digits, of "<" or of spaces takes quadratic time.
 _SRT_TIME = re.compile(r"(?<!\d)(\d+:)?\d+:\d+[,.]\d+\s*-->\s*(\d+:)?\d+:\d+[,.]\d+")
-_VOICE = re.compile(r"<v(?:\.[\w.-]+)?\s+([^<>]+)>")
+_VOICE = re.compile(r"<v(?:\.[\w.-]+)?\s+([^<>\s][^<>]*)>")
 _TAGS = re.compile(r"<[^<>]+>")
 _HTML_TAG = re.compile(r"<(/?)(cite|time|p)\b[^<>]*>", re.I)
 
@@ -63,12 +62,12 @@ def parse_srt_vtt(text):
 
 def parse_json(text):
     try:
-        data = json.loads(text)
+        data = load_json(text)
     except ValueError:
         return []
     items = data.get("segments") if isinstance(data, dict) else data
     segments = []
-    for item in items or []:
+    for item in items if isinstance(items, list) else []:
         if not isinstance(item, dict):
             continue
         try:
@@ -77,7 +76,7 @@ def parse_json(text):
         except (TypeError, ValueError, OverflowError):
             continue
         body = str(item.get("body") or "").strip()
-        if body:
+        if body and max(abs(start), abs(end)) <= MAX_SECONDS * 1000:
             segments.append(Segment(start, end, str(item.get("speaker") or ""), body))
     return segments
 

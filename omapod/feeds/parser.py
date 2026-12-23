@@ -15,9 +15,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlsplit
 
-from ..util import MAX_SECONDS, clip, parse_time_string, plain_address
+from ..util import MAX_SECONDS, charset, clip, join_url, parse_time_string, plain_address, web_url
 
 
 class FeedParseError(Exception):
@@ -77,9 +76,12 @@ def _inner_xml(element):
     if len(element) == 0:
         return (element.text or "").strip()
     parts = [element.text or ""]
-    for child in element:
-        child_copy = ET.tostring(child, encoding="unicode", short_empty_elements=True)
-        parts.append(re.sub(r"\sxmlns(:\w+)?=\"[^\"]*\"", "", child_copy))
+    try:
+        for child in element:
+            child_copy = ET.tostring(child, encoding="unicode", short_empty_elements=True)
+            parts.append(re.sub(r"\sxmlns(:\w+)?=\"[^\"]*\"", "", child_copy))
+    except RecursionError:  # thousands of tags inside each other: its text will do
+        return _text(element)
     return "".join(parts).strip()
 
 
@@ -128,7 +130,12 @@ class ParsedFeed:
 
 # ---------------------------------------------------------------- helpers
 
-_MONTHS_DE = {"mär": "Mar", "mai": "May", "okt": "Oct", "dez": "Dec"}
+# English and German, by their first three letters. In the date they become numbers (M12): strptime reads the names of
+# months in the language of the desktop, so what a feed says would depend on it.
+_MONTHS = {name: number for number, names in enumerate((
+    ("jan",), ("feb",), ("mar", "mär", "mrz"), ("apr",), ("may", "mai"), ("jun",), ("jul",), ("aug",), ("sep",),
+    ("oct", "okt"), ("nov",), ("dec", "dez")), 1) for name in names}
+_MONTH_RE = re.compile(rf"\b({'|'.join(_MONTHS)})\w*\.?", re.I)
 
 
 def parse_date(value):
@@ -142,7 +149,7 @@ def parse_date(value):
             if when.tzinfo is None:
                 when = when.replace(tzinfo=timezone.utc)
             return int(when.timestamp())
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):  # OverflowError: an hour of twenty digits
         pass
     iso = value.replace(" ", "T", 1) if re.match(r"^\d{4}-\d\d-\d\d \d", value) else value
     iso = re.sub(r"Z$", "+00:00", iso)
@@ -154,15 +161,15 @@ def parse_date(value):
         return int(when.timestamp())
     except ValueError:
         pass
-    cleaned = value
-    for wrong, right in _MONTHS_DE.items():
-        cleaned = re.sub(wrong, right, cleaned, flags=re.I)
-    cleaned = re.sub(r"^\w+,?\s+", "", cleaned) if re.match(r"^[A-Za-z]+,", cleaned) else cleaned
+    cleaned = re.sub(r"^\w+,?\s+", "", value) if re.match(r"^[A-Za-z]+,", value) else value
+    cleaned = _MONTH_RE.sub(lambda m: f"M{_MONTHS[m.group(1).lower()]}", cleaned, count=1)
     cleaned = re.sub(r"\s+(GMT|UTC)?([+-]\d{1,2})(:?(\d\d))?$",
                      lambda m: " %+03d%s" % (int(m.group(2)), m.group(4) or "00"), cleaned)
-    cleaned = re.sub(r"\.\d+", "", cleaned)
-    for fmt in ("%d %b %Y %H:%M:%S %z", "%d %b %Y %H:%M %z", "%d %B %Y %H:%M:%S %z", "%d %b %Y %H:%M:%S",
-                "%d %b %Y", "%Y-%m-%d", "%b %d %Y %H:%M:%S", "%m/%d/%Y", "%d.%m.%Y"):
+    cleaned = re.sub(r"(:\d\d)\.\d+", r"\1", cleaned)  # parts of a second
+    cleaned = re.sub(r"^(\d{1,2})\.\s", r"\1 ", cleaned)  # "3. Mai 2024"
+    cleaned = re.sub(r"\s+[A-Z]{1,5}$", "", cleaned)  # GMT, or the name of a zone nobody can look up
+    for fmt in ("%d M%m %Y %H:%M:%S %z", "%d M%m %Y %H:%M %z", "%d M%m %Y %H:%M:%S", "%d M%m %Y %H:%M", "%d M%m %Y",
+                "%Y-%m-%d", "M%m %d %Y %H:%M:%S", "%m/%d/%Y", "%d.%m.%Y"):
         try:
             when = datetime.strptime(cleaned.strip(), fmt)
             if when.tzinfo is None:
@@ -252,12 +259,14 @@ def _decode(data):
     if isinstance(data, str):
         return data
     match = re.match(rb"^\s*<\?xml[^>]*encoding=[\"']([A-Za-z0-9_.-]+)[\"']", data)
-    encoding = match.group(1).decode("ascii") if match else "utf-8"
+    encoding = charset(match.group(1).decode("ascii")) if match else ""
     if data.startswith(b"\xef\xbb\xbf"):
         encoding = "utf-8"
+    elif data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16"
     try:
-        return data.decode(encoding)
-    except (LookupError, UnicodeDecodeError):
+        return data.decode(encoding or "utf-8")
+    except UnicodeDecodeError:
         try:
             return data.decode("utf-8")
         except UnicodeDecodeError:
@@ -281,7 +290,7 @@ def _repair(text):
     text = _ENTITY_RE.sub(entity, text)
     text = _BARE_AMP_RE.sub("&amp;", text)
     # Declare well-known prefixes that the feed uses but forgot to declare.
-    root_match = re.search(r"<(rss|feed|rdf:RDF)\b[^>]*>", text)
+    root_match = re.search(r"<(rss|feed|rdf:RDF)\b[^<>]*>", text)  # "[^>]" takes quadratic time on "<rss <rss …"
     if root_match:
         root_tag = root_match.group(0)
         additions = []
@@ -310,13 +319,19 @@ class _AlternateLinkFinder(HTMLParser):
         mime = attrs.get("type", "").lower()
         if "alternate" in rel.split() and mime in ("application/rss+xml", "application/atom+xml", "application/xml",
                                                     "text/xml") and attrs.get("href"):
-            self.links.append({"url": urljoin(self.base_url, attrs["href"]), "title": attrs.get("title", "")})
+            self.links.append({"url": join_url(self.base_url, attrs["href"]), "title": clip(attrs.get("title"))})
+
+
+# A page names its feeds in its head. Reading all of a page of 64 MB would take a quarter of a minute, and each feed
+# becomes a button in a dialog.
+MAX_PAGE_TEXT = 1024 * 1024
+MAX_CANDIDATES = 50
 
 
 def discover_feeds(html_text, base_url):
     finder = _AlternateLinkFinder(base_url)
     try:
-        finder.feed(html_text)
+        finder.feed(html_text[:MAX_PAGE_TEXT])
     except Exception:
         pass
     seen, result = set(), []
@@ -324,7 +339,7 @@ def discover_feeds(html_text, base_url):
         if link["url"] not in seen and _web(link["url"]):
             seen.add(link["url"])
             result.append(link)
-    return result
+    return result[:MAX_CANDIDATES]
 
 
 def _looks_like_html(text):
@@ -346,12 +361,8 @@ MAX_ITEMS = 50_000
 
 
 def _web(url, base=""):
-    try:
-        url = urljoin(base, (url or "").strip()) if url and url.strip() else ""
-        web = urlsplit(url).scheme.lower() in ("http", "https")
-    except ValueError:  # an address Python cannot take apart (brackets that are no IPv6 address)
-        return ""
-    return plain_address(url) if web else ""
+    url = (url or "").strip()
+    return plain_address(web_url(join_url(base, url))) if url else ""
 
 
 def _web_only(feed, base):
@@ -391,12 +402,14 @@ def _parse_feed(data, url):
     first_error = None
     try:
         root = ET.fromstring(data if isinstance(data, bytes) else data.encode("utf-8"))
-    except ET.ParseError as error:
+    except (ET.ParseError, ValueError, LookupError) as error:
+        # Besides broken feeds: the parser knows no encoding with several bytes per character except UTF-8 and
+        # UTF-16 (Shift_JIS, GB2312, Big5 and EUC-KR raise ValueError). The text decoded above is read instead.
         first_error = error
     if root is None:
         try:
             root = ET.fromstring(_repair(text))
-        except ET.ParseError as error:
+        except (ET.ParseError, ValueError) as error:
             raise FeedParseError(f"The podcast feed is broken and could not be read ({first_error or error}).")
     name = _tag(root)
     if name == "rss":
@@ -457,7 +470,7 @@ def _parse_rss_channel(channel, items, base_url):
                 feed.new_feed_url = value
         elif tag == "atom:link":
             if (child.get("rel") or "").lower() == "next" and child.get("href"):
-                feed.next_page_url = urljoin(base_url, child.get("href"))
+                feed.next_page_url = join_url(base_url, child.get("href"))
         elif tag == "podcast:funding":
             url = child.get("url")
             if url:
@@ -467,7 +480,7 @@ def _parse_rss_channel(channel, items, base_url):
     if not feed.image_url:
         feed.image_url = rss_image.strip()
     if feed.image_url and base_url:
-        feed.image_url = urljoin(base_url, feed.image_url)
+        feed.image_url = join_url(base_url, feed.image_url)
     feed.items = [item for item in (_parse_rss_item(element, base_url) for element in items[:MAX_ITEMS])
                   if item is not None]
     return feed
@@ -499,7 +512,7 @@ def _parse_rss_item(element, base_url):
                 valid = True
                 mime = mime or "audio/*"
             if valid and url and not item.media_url:
-                item.media_url = urljoin(base_url, url) if base_url else url
+                item.media_url = join_url(base_url, url) if base_url else url
                 item.media_type = mime
                 size = _int(child.get("length"))
                 item.media_size = size if size >= 16384 else 0
@@ -556,7 +569,7 @@ def _parse_rss_item(element, base_url):
         transcripts.sort(key=lambda t: _transcript_rank(t[0]))
         item.transcript_type, item.transcript_url = transcripts[0]
     if item.image_url and base_url:
-        item.image_url = urljoin(base_url, item.image_url)
+        item.image_url = join_url(base_url, item.image_url)
     if not item.identifier:
         return None
     return item
@@ -582,7 +595,7 @@ def _media_content(item, child, had_default, base_url):
         valid_media = not item.media_url
         mime = "audio/*"
     if valid_media and url and (not item.media_url or (is_default and not had_default)):
-        item.media_url = urljoin(base_url, url) if base_url else url
+        item.media_url = join_url(base_url, url) if base_url else url
         item.media_type = mime
         item.media_size = _int(child.get("fileSize"))
         duration = _int(child.get("duration"))
@@ -628,7 +641,7 @@ def _parse_atom(root, base_url):
             if rel == "alternate" and not feed.link:
                 feed.link = href
             elif rel == "next" and href:
-                feed.next_page_url = urljoin(base_url, href)
+                feed.next_page_url = join_url(base_url, href)
             elif rel == "payment" and href:
                 feed.funding.append({"url": href, "title": child.get("title") or ""})
         elif tag in ("logo", "icon"):
@@ -666,7 +679,7 @@ def _parse_atom(root, base_url):
                 if rel == "enclosure" and href and not item.media_url:
                     mime = guess_mime(child.get("type"), href)
                     if is_media_mime(mime) or not is_image_mime(mime):
-                        item.media_url = urljoin(base_url, href)
+                        item.media_url = join_url(base_url, href)
                         item.media_type = mime or "audio/*"
                         item.media_size = _int(child.get("length"))
                 elif rel == "alternate" and href and not item.link:

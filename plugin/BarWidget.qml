@@ -61,6 +61,7 @@ Panel {
   property string chapter: ""
   property var sleep: null
   readonly property bool playing: connected && (st.status === "playing" || st.status === "loading")
+  property real wheelTravel: 0
   readonly property bool hasEpisode: connected && episode !== null
   readonly property var chapterStarts: st.chapter_starts || []
   readonly property var queue: st.queue || []
@@ -177,6 +178,16 @@ Panel {
     }
   }
 
+  // How many notches the wheel turned. A mouse says 120 for one; a touchpad sends many small distances for one
+  // movement, which are added up. (Util.wheelSteps does the same, in newer versions of the shell.)
+  function wheelSteps(delta) {
+    delta = Math.max(-120, Math.min(120, delta))
+    var travel = (root.wheelTravel * delta < 0 ? 0 : root.wheelTravel) + delta
+    var steps = travel < 0 ? Math.ceil(travel / 120) : Math.floor(travel / 120)
+    root.wheelTravel = travel - steps * 120
+    return steps
+  }
+
   function setPosition(ms) {
     root.position = ms
     root.receivedAt = Date.now()
@@ -278,10 +289,10 @@ Panel {
     }
   }
 
-  // Move the position smoothly between the app's once-a-second pushes.
+  // Move the position smoothly between the app's once-a-second pushes, once there is something to hear.
   Timer {
     interval: 250
-    running: root.playing
+    running: root.connected && root.st.status === "playing"
     repeat: true
     onTriggered: {
       var next = root.position + (Date.now() - root.receivedAt) * root.speed
@@ -376,8 +387,8 @@ Panel {
     }
     onWheel: function(wheel) {
       if (!root.hasEpisode) return
-      if (wheel.angleDelta.y > 0) root.send("forward")
-      else if (wheel.angleDelta.y < 0) root.send("rewind")
+      var steps = root.wheelSteps(wheel.angleDelta.y)
+      if (steps !== 0) root.send(steps > 0 ? "forward" : "rewind")
     }
     onEntered: if (root.bar) root.bar.showTooltip(root, root.hasEpisode
       ? (root.episode.title + "\n" + root.episode.podcast + "  ·  " + root.clock(root.livePosition) + " / " + root.clock(root.duration))

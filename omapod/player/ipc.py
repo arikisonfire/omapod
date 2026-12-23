@@ -16,7 +16,7 @@ from gi.repository import GLib
 
 from .. import APP_NAME, VERSION
 from ..events import bus
-from ..util import clip, fmt_speed
+from ..util import clip, fmt_speed, load_json
 
 PROTOCOL = 1
 
@@ -118,10 +118,8 @@ class ControlServer:
         self._send(client, self.snapshot())
         return True
 
-    def _read(self, _fd, condition, client):
-        if condition & (GLib.IO_HUP | GLib.IO_ERR):
-            self._drop(client)
-            return False
+    def _read(self, _fd, _condition, client):
+        # What a client sent before it hung up still counts; nothing left to read ends the connection.
         try:
             data = client.sock.recv(65536)
         except BlockingIOError:
@@ -242,7 +240,7 @@ class ControlServer:
 
     def _handle_line(self, client, line):
         try:
-            message = json.loads(line)
+            message = load_json(line.decode("utf-8", "replace"))
             command = message.get("cmd")
         except (ValueError, AttributeError):
             self._send(client, {"type": "error", "error": "bad json"})

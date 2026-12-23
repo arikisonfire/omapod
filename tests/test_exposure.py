@@ -456,7 +456,7 @@ class Playback(Servers):
         host.routes["/real.mp3"] = (200, {"Content-Type": "audio/mpeg"}, (FIX / "tone.mp3").read_bytes())
         events = []
         with mock.patch.dict(os.environ, {"OMAPOD_MPV_AO": "null"}):
-            mpv = Mpv(os.path.join(self.tmp, "mpv.sock"), events.append, log_path=os.path.join(self.tmp, "mpv.log"))
+            mpv = Mpv(events.append)
             mpv.start()
         self.addCleanup(mpv.quit)
 
@@ -476,7 +476,6 @@ class Playback(Servers):
         events.clear()
         mpv.loadfile(host.base + "/real.mp3")
         wait("file-loaded")
-        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.tmp, "mpv.log")).st_mode), 0o600)
 
 
 class OtherPrograms(Servers):
@@ -606,7 +605,8 @@ class PrivateFolders(unittest.TestCase):
 
 # Calls that reach outside the process, by what they reach. A name ending in a dot is a prefix.
 REACHES = {
-    "program": ("subprocess.", "os.exec", "os.spawn", "os.system", "os.popen", "os.kill", "os.fork", "pty.",
+    "program": ("subprocess.", "os.exec", "os.spawn", "os.system", "os.popen", "os.kill", "signal.pidfd_send_signal",
+                "os.fork", "pty.",
                 "Gio.AppInfo.launch", "Gio.Subprocess", "GLib.spawn", "Gtk.UriLauncher", "Gtk.show_uri",
                 "webbrowser."),
     "code": ("eval", "exec", "compile", "__import__", "pickle.", "marshal.", "shelve.", "importlib.import_module",

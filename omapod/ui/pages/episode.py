@@ -216,7 +216,7 @@ class EpisodePage(BasePage):
     def _on_download(self, _button):
         e = self.episode
         if self.ctx.downloads.is_active(e.id):
-            self.ctx.downloads.cancel(e.id)
+            self.ctx.library.cancel_download(e.id)
         elif e.is_downloaded:
             self.ctx.delete_downloads([e.id])
         else:

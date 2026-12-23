@@ -313,7 +313,7 @@ class HomePage(BasePage):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         hidden = set(settings.get("home_hidden") or [])
         checks = {}
-        for key in settings.get("home_sections") or list(SECTIONS):
+        for key in [k for k in settings.get("home_sections") or list(SECTIONS) if k in SECTIONS]:
             check = Gtk.CheckButton(label=_(SECTIONS[key]), active=key not in hidden)
             checks[key] = check
             box.append(check)

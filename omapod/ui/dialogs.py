@@ -9,7 +9,7 @@ from gi.repository import Adw, Gio, GLib, Gtk
 
 from ..i18n import _, ngettext
 from ..models import VOLUME_ADAPTATIONS
-from ..util import fmt_datetime, fmt_long_duration, fmt_speed, html_to_text
+from ..util import clip, fmt_datetime, fmt_long_duration, fmt_speed, html_to_text
 from .widgets.common import label, text_row
 from .widgets.shownotes import ShowNotes
 
@@ -317,8 +317,13 @@ def ask_sync_account(parent, user, host, on_yes, on_no=None):
 def choose_feed(parent, candidates, callback):
     dialog = Adw.AlertDialog(heading=_("Choose a feed"),
                              body=_("This website offers more than one feed. Which one do you want?"))
-    for index, candidate in enumerate(candidates[:6]):
-        dialog.add_response(f"c{index}", candidate.get("title") or candidate["url"])
+    candidates = candidates[:6]
+    titles = [clip(" ".join((candidate.get("title") or "").split()), 60) for candidate in candidates]
+    for index, candidate in enumerate(candidates):
+        text = titles[index]
+        if not text or titles.count(text) > 1:  # then only the address tells one from the other
+            text = f"{text} {clip(candidate['url'], 100)}".strip()
+        dialog.add_response(f"c{index}", text.replace("_", "__"))  # one underscore would mark a letter as a shortcut
     dialog.add_response("cancel", _("Cancel"))
     dialog.set_close_response("cancel")
 
@@ -397,7 +402,16 @@ def password_matches(password, stored):
     return bool(stored) and hmac.compare_digest(legacy, stored)
 
 
-def check_parental(ctx, on_ok):
+def allow_subscribing(ctx, action):
+    """Runs action(), which subscribes to something: after the parental control password, where one is asked for."""
+    if ctx.settings.get("parental_enabled") and ctx.settings.get("parental_require_subscribe"):
+        check_parental(ctx, action)
+    else:
+        action()
+
+
+def check_parental(ctx, on_ok, toast=None):
+    """Asks for the parental control password and runs on_ok() for the right one; toast: where to say it is wrong."""
     dialog = Adw.AlertDialog(heading=_("Parental control"),
                              body=_("Enter the parental control password to continue."))
     entry = Gtk.PasswordEntry(show_peek_icon=True, activates_default=True)
@@ -415,7 +429,7 @@ def check_parental(ctx, on_ok):
                 ctx.settings.set("parental_password_hash", password_hash(entry.get_text()))
             on_ok()
         else:
-            ctx.toast(_("Wrong password"))
+            (toast or ctx.toast)(_("Wrong password"))
 
     dialog.connect("response", on_response)
     dialog.present(ctx.window)

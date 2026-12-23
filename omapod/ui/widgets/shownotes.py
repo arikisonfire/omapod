@@ -21,22 +21,33 @@ BLOCK = {"p", "div", "section", "article", "blockquote", "pre", "table", "tr", "
 # GtkLabel is laid out on the main thread, in quadratic time for a long paragraph (worse for a long word: 100 KB
 # without a space took five minutes) and in time that grows with links × text (4000 links in 80 KB: seconds).
 # So longer show notes are cut, a paragraph breaks after MAX_PARAGRAPH characters (at a space if there is one),
-# and links past the budget stay plain text.
+# and links past the budget stay plain text. The time also grows with the square of how often the formatting changes
+# (120,000 changes: four seconds), so past MAX_CHANGES it does not change any more.
 MAX_CHARS = 100_000
 MAX_PARAGRAPH = 2000
 MAX_LINKS = 500
 LINK_BUDGET = 10_000_000  # links × characters
+MAX_CHANGES = 5000
 _TAG = re.compile(r"(<[^>]*>)")
+_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")  # no text, and a NUL would end the markup half-way
 
 
 class _Converter(HTMLParser):
+    FORMAT = {"b": "b", "strong": "b", "h1": "b", "h2": "b", "h3": "b", "h4": "b", "h5": "b", "h6": "b", "i": "i",
+              "em": "i", "cite": "i", "u": "u", "s": "s", "strike": "s", "del": "s", "code": "tt", "tt": "tt",
+              "kbd": "tt"}
+
     def __init__(self, link_timestamps):
         super().__init__(convert_charrefs=True)
         self.parts = []
-        self.stack = []
+        # The elements open in the markup, outermost first, as (name, start tag), and how often the notes opened
+        # each. Markup must be nested, and notes need not be: one tag left open or crossed with another, and the
+        # label takes none of it. As every name is in the list once at most, deeply nested notes cost no more.
+        self.open = []
+        self.count = {}
+        self.changes = 0
         self.lists = []
         self.link_timestamps = link_timestamps
-        self.in_link = 0
         self.skip = 0
         # What _newline needs to know about the text so far, kept up to date instead of joining all parts for
         # every block (quadratic time for many paragraphs).
@@ -53,26 +64,38 @@ class _Converter(HTMLParser):
         if self.has_text and self.trailing_newlines < count:
             self._emit("\n" * (count - self.trailing_newlines))
 
+    def _start(self, name, markup=""):
+        self.count[name] = self.count.get(name, 0) + 1
+        if self.count[name] == 1:
+            self.open.append((name, markup or f"<{name}>"))
+            self.parts.append(self.open[-1][1])
+
+    def _end(self, name):
+        """Closes an element. What was opened inside of it and goes on is closed before it and opened again."""
+        if not self.count.get(name):
+            return
+        self.count[name] -= 1
+        if self.count[name]:
+            return
+        index = [entry[0] for entry in self.open].index(name)
+        inside = self.open[index + 1:]
+        self.changes += 1 + len(inside)
+        self.parts += [f"</{entry[0]}>" for entry in reversed(self.open[index:])]
+        self.parts += [markup for _name, markup in inside]
+        self.open[index:] = inside
+
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if tag in ("script", "style", "head", "title"):
             self.skip += 1
             return
+        if tag == "body":  # </head> may be left out
+            self.skip = 0
         if tag in BLOCK:
             self._newline(2 if tag not in ("li", "tr", "div") else 1)
-        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            self._emit("<b>")
-            self.stack.append("</b>")
-        elif tag in ("b", "strong"):
-            self._emit("<b>")
-        elif tag in ("i", "em", "cite"):
-            self._emit("<i>")
-        elif tag == "u":
-            self._emit("<u>")
-        elif tag in ("s", "strike", "del"):
-            self._emit("<s>")
-        elif tag in ("code", "tt", "kbd"):
-            self._emit("<tt>")
+        if tag in self.FORMAT:
+            if self.changes < MAX_CHANGES:
+                self._start(self.FORMAT[tag])
         elif tag == "br":
             self._emit("\n")
         elif tag in ("ul", "ol"):
@@ -88,9 +111,8 @@ class _Converter(HTMLParser):
         elif tag == "a":
             href = (attrs.get("href") or "").strip()
             if href and not href.lower().startswith("javascript:"):
-                self._emit(f'<a href="{html.escape(href, quote=True)}">')
-                self.in_link += 1
-                self.stack.append("a")
+                self._end("a")  # there are no links in links: the next one ends the one before
+                self._start("a", f'<a href="{html.escape(href, quote=True)}">')
         elif tag == "img":
             alt = (attrs.get("alt") or "").strip()
             if alt:
@@ -102,29 +124,14 @@ class _Converter(HTMLParser):
         if tag in ("script", "style", "head", "title"):
             self.skip = max(0, self.skip - 1)
             return
-        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            if "</b>" in self.stack:
-                self.stack.remove("</b>")
-                self._emit("</b>")
-        elif tag in ("b", "strong"):
-            self._emit("</b>")
-        elif tag in ("i", "em", "cite"):
-            self._emit("</i>")
-        elif tag == "u":
-            self._emit("</u>")
-        elif tag in ("s", "strike", "del"):
-            self._emit("</s>")
-        elif tag in ("code", "tt", "kbd"):
-            self._emit("</tt>")
+        if tag in self.FORMAT:
+            self._end(self.FORMAT[tag])
         elif tag in ("ul", "ol"):
             if self.lists:
                 self.lists.pop()
             self._newline(2)
-        elif tag == "a" and self.in_link:
-            if "a" in self.stack:
-                self.stack.remove("a")
-            self.in_link -= 1
-            self._emit("</a>")
+        elif tag == "a":
+            self._end("a")
         if tag in BLOCK:
             self._newline(2 if tag not in ("li", "tr", "div") else 1)
 
@@ -132,14 +139,33 @@ class _Converter(HTMLParser):
         if self.skip:
             return
         data = re.sub(r"\s+", " ", data)
-        escaped = html.escape(data, quote=False)
-        if not self.in_link:
-            escaped = _URL_RE.sub(lambda m: f'<a href="{m.group(0)}">{m.group(0)}</a>', escaped)
-        if self.link_timestamps and not self.in_link:
-            escaped = _TIME_RE.sub(lambda m: f'<a href="{SEEK_SCHEME}{m.group(1)}">{m.group(1)}</a>', escaped)
-        self._emit(escaped)
+        if self.count.get("a"):
+            self._emit(html.escape(data, quote=False))
+            return
+        position = 0
+        for match in _URL_RE.finditer(data):
+            start, end = match.span()
+            if start < position:
+                continue
+            url = match.group()
+            if data[end:end + 1] == ")" and url.count("(") > url.count(")"):  # …/wiki/Podcast_(disambiguation)
+                url, end = url + ")", end + 1
+            self._timestamps(data[position:start])
+            self._emit(f'<a href="{html.escape(url, quote=True)}">{html.escape(url, quote=False)}</a>')
+            position = end
+        self._timestamps(data[position:])
+
+    def _timestamps(self, text):
+        """Text that is in no link. An address can have what looks like a time in it (https://host/12:34)."""
+        text = html.escape(text, quote=False)
+        if self.link_timestamps:
+            text = _TIME_RE.sub(lambda m: f'<a href="{SEEK_SCHEME}{m.group(1)}">{m.group(1)}</a>', text)
+        if text:
+            self._emit(text)
 
     def result(self):
+        self.parts += [f"</{name}>" for name, _markup in reversed(self.open)]
+        self.open, self.count = [], {}
         text = "\n".join(line.rstrip(" \t") for line in "".join(self.parts).split("\n"))
         text = re.sub(r"\n{3,}", "\n\n", text)
         return text.strip()
@@ -189,14 +215,25 @@ def _for_label(markup):
     return "".join(out)
 
 
+def _valid(markup):
+    """Whether a label takes the markup. Pango does not know <a>, which GtkLabel reads itself; it is nested like the
+    other elements, so <span> can stand for it."""
+    try:
+        Pango.parse_markup(markup.replace("</a>", "</span>").replace("<a ", "<span ").replace(" href=", " lang="), -1,
+                           "\0")
+    except GLib.Error:
+        return False
+    return True
+
+
 def to_markup(value, link_timestamps=True):
     if not value:
         return ""
+    value = _CONTROL.sub("", value)
     if len(value) > MAX_CHARS:
         value = value[:MAX_CHARS] + "…"
     if not looks_like_html(value):
         value = html.escape(value).replace("\n", "<br>")
-        value = re.sub(r"(https?://[^\s<]+)", r'<a href="\1">\1</a>', value)
     converter = _Converter(link_timestamps)
     try:
         converter.feed(value)
@@ -204,12 +241,7 @@ def to_markup(value, link_timestamps=True):
         markup = _for_label(converter.result())
     except Exception:
         return _for_label(_plain(value))
-    # Validate (GtkLabel handles <a> itself, Pango does not know it); fall back to plain text.
-    try:
-        Pango.parse_markup(re.sub(r"</?a\b[^>]*>", "", markup), -1, "\0")
-    except GLib.Error:
-        return _for_label(_plain(value))
-    return markup
+    return markup if _valid(markup) else _for_label(_plain(value))
 
 
 class ShowNotes(Gtk.Label):
@@ -224,6 +256,7 @@ class ShowNotes(Gtk.Label):
 
     def set_notes(self, value, empty_text=""):
         markup = to_markup(value)
+        self.set_text("")  # a label keeps the text it has when it cannot read the markup: the episode before's
         if markup:
             self.set_markup(markup)
         else:

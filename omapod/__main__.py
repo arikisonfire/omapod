@@ -9,17 +9,41 @@
 
 import json
 import os
+import re
 import sys
 import time
 
 
-def _apply_pending_import():
-    """Swap in a database chosen for import, before anything opens the database."""
-    from .config import paths
+def _apply_pending_import(attempts=40):
+    """Swap in a database chosen for import, before anything opens the database, and only while no other omaPOD has
+    it open: the one that was asked for the import may still be busy quitting, or the hourly refresh may run. SQLite
+    keeps the newest part of a database in files next to it, which the other process would go on writing and in the
+    end delete, now those of the new library. An omaPOD that runs brings the import in when it starts again; anything
+    else is waited for, some 20 seconds at most, and then the import waits for the next start."""
+    from .config import instance_lock, paths
+    from .player.ipc import send_command
 
     pending = str(paths.db) + ".import"
-    if not os.path.exists(pending):
-        return
+    for attempt in range(attempts):
+        if not os.path.exists(pending):
+            return
+        lock = instance_lock("import", stop_refresh=True)
+        if lock is not None:
+            with lock:
+                if os.path.exists(pending):
+                    _swap_in(pending)
+            return
+        try:
+            send_command(paths.control_socket, "state")
+            return
+        except OSError:
+            if attempt < attempts - 1:
+                time.sleep(0.5)
+
+
+def _swap_in(pending):
+    from .config import paths
+
     if os.path.exists(paths.db):
         import sqlite3
 
@@ -99,11 +123,16 @@ def _ctl(args):
         print("omaPOD is not running.", file=sys.stderr)
         return 1
     if command == "state":
-        print(json.dumps(state, indent=2, ensure_ascii=False))
+        print(_printable(json.dumps(state, indent=2, ensure_ascii=False)))
     if not reply.get("ok"):
-        print(reply.get("error") or "failed", file=sys.stderr)
+        print(_printable(str(reply.get("error") or "failed")), file=sys.stderr)
         return 1
     return 0
+
+
+def _printable(text):
+    """Text for a terminal. Titles come from feeds, and terminals obey more control characters than JSON escapes."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]", lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
 def _headless_refresh():
@@ -167,7 +196,6 @@ def main(argv=None):
         if result is not None:
             return result
         argv = []
-    _apply_pending_import()
     if argv and argv[0] == "--refresh":
         # A running omaPOD refreshes itself; only work headless when it is closed.
         from .config import paths
@@ -177,7 +205,9 @@ def main(argv=None):
             send_command(paths.control_socket, "refresh")
             return 0
         except OSError:
+            _apply_pending_import()
             return _headless_refresh()
+    _apply_pending_import()
     import gi
 
     gi.require_version("Gtk", "4.0")

@@ -306,8 +306,8 @@ class CredentialsStayWithTheirHost(Servers):
                 # A login written into an address is never used: the only one is the podcast's own (test_logins).
                 ("https://own:login@cdn.example/ep.mp3", "https://cdn.example/ep.mp3"),
                 ("https://own:login@podcast.example/ep.mp3", "https://us%20er:p%40ss%3Aword@podcast.example/ep.mp3"),
-                # No login for it: Python reads no port here, but ffmpeg would read 8443 (see test_exposure).
-                ("https://podcast.example:8443x/ep.mp3", "https://podcast.example:8443x/ep.mp3")):
+                # Not opened: Python reads no port here, but ffmpeg would read 8443 (see test_exposure).
+                ("https://podcast.example:8443x/ep.mp3", None)):
             player.episode = Episode(media_url=media)
             self.assertEqual(player._source(), expected)
         player.feed = Feed(url="http://podcast.example/feed.xml", username="user", password="pass")
@@ -328,13 +328,16 @@ class CredentialsStayWithTheirHost(Servers):
         podcast.routes["/own.mp3"] = other.routes["/elsewhere.mp3"] = (200, {"Content-Type": "audio/mpeg"}, tone)
         podcast.private.add("/own.mp3")
         podcast.routes["/stats.mp3"] = (302, {"Location": other.base + "/elsewhere.mp3"}, b"")
+        podcast.routes["/asks.mp3"] = (302, {"Location": other.base + "/private.mp3"}, b"")
+        other.routes["/private.mp3"] = other.routes["/elsewhere.mp3"]
+        other.private.add("/private.mp3")
         with self.db.tx() as conn:
             feed_id = self.db.insert_feed(conn, {"url": podcast.base + "/feed.xml", "title": "Private",
                                                  "state": FEED_SUBSCRIBED, "username": "user", "password": "pass"})
-            redirected, own = (self.db.insert_episode(conn, {"feed_id": feed_id, "guid": name, "title": name,
-                                                             "media_url": podcast.base + f"/{name}.mp3",
-                                                             "media_type": "audio/mpeg"})
-                               for name in ("stats", "own"))
+            redirected, own, asks = (self.db.insert_episode(conn, {"feed_id": feed_id, "guid": name, "title": name,
+                                                                   "media_url": podcast.base + f"/{name}.mp3",
+                                                                   "media_type": "audio/mpeg"})
+                                     for name in ("stats", "own", "asks"))
         player = PlayerController(self.library, self.settings, config.paths)
         self.library.player = player
         try:
@@ -342,10 +345,13 @@ class CredentialsStayWithTheirHost(Servers):
                 self.assertTrue(player.play_episode(episode_id, checked=True))
                 self.assertTrue(run_until(lambda: player.status == "playing" and player.position > 500),
                                 player.error)
+            self.assertTrue(player.play_episode(asks, checked=True))
+            self.assertTrue(run_until(lambda: player.error))
         finally:
             player.shutdown()  # before tearDown closes the database
-        self.assertEqual(other.credentials(), [None])
-        self.assertNotIn(AUTH, podcast.credentials("/stats.mp3"))
+        self.assertIn(None, other.credentials("/elsewhere.mp3"))
+        self.assertIn(None, other.credentials("/private.mp3"))
+        self.assertEqual(set(other.credentials()), {None})  # not even when it asks for them
         self.assertIn(AUTH, podcast.credentials("/own.mp3"))
 
     def test_password_protected_podcast_does_not_move_to_another_host(self):
@@ -424,14 +430,15 @@ class StreamCertificates(Servers):
         if self.tls is None:
             self.skipTest("openssl is not installed")
 
-    def play(self, mpv_class=None):
+    def play(self, *more):
         """Streams an episode of a protected podcast from a server with a certificate the system does not trust.
         Returns the player's error and the credentials the server received."""
         from omapod import config
         from omapod.models import FEED_SUBSCRIBED
-        from omapod.player import controller
+        from omapod.player import controller, mpv
         from tests.test_player import run_until
 
+        start = mpv.subprocess.Popen
         podcast = self.host(tls=self.tls)
         podcast.routes["/own.mp3"] = (200, {"Content-Type": "audio/mpeg"}, (FIX / "tone.mp3").read_bytes())
         podcast.private.add("/own.mp3")
@@ -441,7 +448,7 @@ class StreamCertificates(Servers):
             episode_id = self.db.insert_episode(conn, {"feed_id": feed_id, "guid": "own", "title": "own",
                                                        "media_url": podcast.base + "/own.mp3",
                                                        "media_type": "audio/mpeg"})
-        with mock.patch.object(controller, "Mpv", mpv_class or controller.Mpv):
+        with mock.patch.object(mpv.subprocess, "Popen", lambda args, **rest: start([*args, *more], **rest)):
             player = controller.PlayerController(self.library, self.settings, config.paths)
             self.library.player = player
             try:
@@ -457,15 +464,7 @@ class StreamCertificates(Servers):
         self.assertEqual(credentials, [])  # not even a request, so no 401 could ask for the password
 
     def test_a_trusted_server_gets_the_stream_with_the_password(self):
-        from omapod.player.mpv import Mpv
-
-        authority = str(self.tls[0])
-
-        class Trusting(Mpv):  # as if the system trusted the server's certificate
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, extra_args=[f"--tls-ca-file={authority}"], **kwargs)
-
-        error, credentials = self.play(Trusting)
+        error, credentials = self.play(f"--tls-ca-file={self.tls[0]}")  # as if the system trusted the certificate
         self.assertEqual(error, "")
         self.assertIn(AUTH, credentials)
 
@@ -1686,6 +1685,8 @@ class SharedDownloadFolder(SharedFolder):
     def test_a_stale_part_starts_again_and_a_good_one_continues(self):
         """What the old code did by name (truncate after HTTP 416, append to resume) now goes through the open
         file."""
+        from omapod.net.downloads import Partial
+
         ranges = []
 
         def media(handler):
@@ -1714,6 +1715,7 @@ class SharedDownloadFolder(SharedFolder):
                 del ranges[:]
                 episode_id = self.episode(title, "/ranges.mp3")
                 (self.folder / f".{episode_id}.part").write_bytes(left_over)
+                self.db.set_here("part", episode_id, Partial(self.server.base + "/ranges.mp3", total=size).dump())
                 episode, reason = self.download(episode_id)
                 self.assertTrue(episode.is_downloaded, reason)
                 self.assertEqual(Path(episode.file_path).read_bytes(), self.audio)
@@ -1759,8 +1761,8 @@ class TwoProcesses(Servers):
 
         holder = subprocess.Popen(
             [sys.executable, "-c", "import signal, sys, time; from omapod.config import instance_lock\n"
-             "lock = instance_lock('refresh'); print('held', flush=True)\n"
-             "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); time.sleep(30)"],
+             "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+             "lock = instance_lock('refresh'); print('held', flush=True); time.sleep(30)", "omapod", "--refresh"],
             cwd=Path(__file__).resolve().parents[1], env=dict(os.environ), stdout=subprocess.PIPE, text=True)
         self.addCleanup(holder.kill)
         self.assertEqual(holder.stdout.readline().strip(), "held")
@@ -2084,7 +2086,6 @@ class SocketFolder(unittest.TestCase):
         self.own.chmod(0o777)
         paths = Paths()
         self.assertEqual(paths.control_socket, self.own / "control.sock")
-        self.assertEqual(paths.mpv_socket.parent, self.own)
         self.assertEqual(self.mode(self.own), 0o700)
 
     def test_a_link_or_a_folder_of_someone_else_is_not_used(self):
@@ -2099,7 +2100,7 @@ class SocketFolder(unittest.TestCase):
         folder = paths.control_socket.parent
         self.assertNotIn(folder, (self.own, elsewhere))
         self.assertEqual((folder.parent, self.mode(folder)), (self.tmp, 0o700))
-        self.assertEqual(paths.mpv_socket.parent, folder)  # one folder for the whole run
+        self.assertEqual(paths.control_socket.parent, folder)  # one folder for the whole run
         with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):  # as if another user made it
             folder = Paths().control_socket.parent
         self.assertNotEqual(folder.name, f"omapod-{os.getuid() + 1}")

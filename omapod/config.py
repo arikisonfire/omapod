@@ -96,10 +96,6 @@ class Paths:
         return self._socket("control.sock")
 
     @property
-    def mpv_socket(self):
-        return self._socket(f"mpv-{os.getpid()}.sock")
-
-    @property
     def state_file(self):
         """Last known player state, for the bar plugin while the app is closed."""
         return self.runtime / "state.json"
@@ -437,12 +433,31 @@ def credentials():
     return _credentials
 
 
+def _stop_refresh(pid):
+    """Asks omaPOD's background refresh to end (SIGTERM). Its number comes from a file, and once the refresh that wrote
+    it has ended, another program can have the number. So the process is held on to first (pidfd) and looked at then:
+    the signal goes to the very process that was looked at, or to none."""
+    import signal
+
+    try:
+        process = os.pidfd_open(pid)
+    except (OSError, OverflowError):  # it has ended
+        return
+    try:
+        arguments = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        if b"--refresh" in arguments and any(b"omapod" in argument for argument in arguments):
+            signal.pidfd_send_signal(process, signal.SIGTERM)
+    except OSError:
+        pass
+    finally:
+        os.close(process)
+
+
 def instance_lock(role, stop_refresh=False):
     """The lock that keeps the app and the background refresh (role "refresh") from running at the same time.
     Returns the open lock file, held until it is closed or the process ends, or None when another process has
     it. With stop_refresh (the app), a background refresh that has it is asked to stop (SIGTERM)."""
     import fcntl
-    import signal
 
     paths.runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     handle = open(paths.runtime / "instance.lock", "a+", encoding="utf-8")
@@ -452,11 +467,8 @@ def instance_lock(role, stop_refresh=False):
         handle.seek(0)
         holder = handle.read().split()
         handle.close()
-        if stop_refresh and len(holder) == 2 and holder[0] == "refresh" and holder[1].isdigit():
-            try:
-                os.kill(int(holder[1]), signal.SIGTERM)
-            except OSError:
-                pass
+        if stop_refresh and len(holder) == 2 and holder[0] == "refresh" and holder[1].isdecimal():
+            _stop_refresh(int(holder[1]))
         return None
     handle.truncate(0)
     handle.write(f"{role} {os.getpid()}\n")
@@ -724,6 +736,25 @@ def name_taken(folder_fd, name):
     except FileNotFoundError:
         return False
     return True
+
+
+def partial_name(episode_id):
+    """What a download is called until it is complete, in its podcast's folder."""
+    return f".{int(episode_id)}.part"
+
+
+def remove_partials(podcast, episode_ids):
+    """Deletes what unfinished downloads of these episodes left in a podcast's folder (open_podcast_folder)."""
+    try:
+        folder_fd = open_podcast_folder(podcast)
+    except OSError:
+        return
+    try:
+        for episode_id in episode_ids:
+            with contextlib.suppress(OSError):
+                os.unlink(partial_name(episode_id), dir_fd=folder_fd)
+    finally:
+        os.close(folder_fd)
 
 
 def open_partial(folder_fd, name):

@@ -1,9 +1,7 @@
 """Chapters from the feed (Podlove Simple Chapters), from Podcasting 2.0 JSON
 files and from the media file itself, merged the way AntennaPod does it."""
 
-import json
-
-from ..util import MAX_SECONDS, clip, plain_address
+from ..util import MAX_SECONDS, clip, load_json, plain_address
 
 # Far more than any episode has. Chapters come from feeds, chapter files and media files, and each one becomes a
 # row on Now Playing and a segment of the progress bar: a list of millions would stall the window.
@@ -13,7 +11,7 @@ MAX_CHAPTERS = 1000
 def parse_json_chapters(data):
     """Podcasting 2.0 chapters file -> [{'start', 'title', 'url', 'image'}] or None."""
     try:
-        obj = json.loads(data if isinstance(data, str) else data.decode("utf-8", "replace"))
+        obj = load_json(data if isinstance(data, str) else data.decode("utf-8", "replace"))
         items = obj.get("chapters")
     except (ValueError, AttributeError):
         return None

@@ -5,6 +5,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk
 from ...i18n import _, ngettext
 from ...models import FEED_ARCHIVED, FEED_SUBSCRIBED
 from ...util import fmt_date
+from ..dialogs import allow_subscribing
 from ..widgets.common import Cover, EmptyState, clear_box, confirm, label
 from ..window import sort_feeds
 from .base import BasePage
@@ -263,7 +264,7 @@ class SubscriptionsPage(BasePage):
         add("inbox", lambda fid: lib.remove_all_from_inbox(fid))
         add("tags", lambda fid: self._tags(fid))
         add("archive", lambda fid: lib.archive([fid]))
-        add("restore", lambda fid: lib.archive([fid], archived=False))
+        add("restore", lambda fid: allow_subscribing(self.ctx, lambda: lib.archive([fid], archived=False)))
         add("unsubscribe", lambda fid: confirm(self.ctx.window, _("Unsubscribe?"),
                                                _("Unsubscribing removes the subscription including all its episodes, "
                                                  "downloads, playback history and statistics."), _("Unsubscribe"),

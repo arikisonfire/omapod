@@ -1,14 +1,16 @@
 """Small helpers shared by the core and the UI."""
 
+import codecs
 import hashlib
 import html
+import json
 import math
 import re
 import time
 import unicodedata
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
-from urllib.parse import parse_qsl, quote, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit
 
 from .i18n import _, ngettext
 
@@ -19,6 +21,12 @@ def now_ms():
 
 def now_s():
     return int(time.time())
+
+
+def due(last, seconds):
+    """Whether `seconds` have passed since `last`. Also when `last` is still to come: the computer's clock was ahead
+    when it was noted, and what happens every so often must not wait until then."""
+    return not 0 <= now_s() - int(last or 0) < seconds
 
 
 def fmt_clock(ms, force_hours=False):
@@ -125,9 +133,34 @@ def fmt_speed(speed):
     return text + "×"
 
 
+def parse_speeds(text):
+    """The playback speeds in a list as it is typed: "0.75, 1, 1.5", and with the decimal comma of many languages,
+    "0,75, 1, 1,5". A comma in the middle of a word is one of those, unless the word has more commas or a point."""
+    speeds = set()
+    for word in re.split(r"[;×x\s]+", text or ""):
+        word = word.strip(",")
+        for part in [word.replace(",", ".")] if word.count(",") == 1 and "." not in word else word.split(","):
+            try:
+                speed = round(float(part), 2)
+            except ValueError:
+                continue
+            if 0.25 <= speed <= 4:
+                speeds.add(speed)
+    return sorted(speeds)
+
+
 # Times beyond this many seconds (some 31 years) are garbage. The limit also keeps every value far inside the
 # 64-bit integers SQLite stores.
 MAX_SECONDS = 10 ** 9
+
+
+def clamp_ms(value):
+    """A time in milliseconds from a player, a feed or a server as a whole number that can be stored: 0 for none, for a
+    negative one and for what is no finite number, at most MAX_SECONDS."""
+    try:
+        return max(0, min(int(value or 0), MAX_SECONDS * 1000))
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 def parse_time_string(text):
@@ -221,7 +254,104 @@ def safe_filename(name, max_len=120, max_bytes=240):
 def web_url(url):
     """url if it is an http(s) address, else "": for links in pages omaPOD writes from feed data."""
     url = (url or "").strip()
-    return url if urlsplit(url).scheme.lower() in ("http", "https") else ""
+    try:
+        return url if urlsplit(url).scheme.lower() in ("http", "https") else ""
+    except ValueError:  # an address Python cannot take apart (brackets that are no IPv6 address)
+        return ""
+
+
+def join_url(base, url):
+    """urljoin for addresses from feeds and web pages: "" for one Python cannot take apart. urljoin raises for it,
+    and one such address must not cost the whole feed it is in."""
+    try:
+        return urljoin(base, url)
+    except ValueError:
+        return ""
+
+
+# Links to subscribe with, as other programs and websites write them: the scheme in place of http(s)
+# (podcast://host/feed) or in front of the whole address (feed:https://host/feed).
+_SUBSCRIBE_RE = re.compile(r"(?is)^(antennapod-subscribe|podcast|itpc|pcast|feed):(?://)?(.+)$")
+_OTHER_KIND_RE = re.compile(r"(?i)(mailto|tel|sms|javascript|data|file|about|urn|magnet|sip|xmpp|omapod_local):")
+
+
+def feed_address(text):
+    """The web address that what was typed, pasted or opened as a link to a podcast stands for: with https:// when it
+    names no scheme. "" for an address of another kind (file:, mailto:)."""
+    text = (text or "").strip()
+    match = _SUBSCRIBE_RE.match(text)
+    if match:
+        text = match.group(2)
+        if match.group(1).lower() == "antennapod-subscribe":
+            text = unquote(text)
+    if not re.match(r"(?i)https?://", text):
+        if not text or "://" in text or _OTHER_KIND_RE.match(text):
+            return ""
+        text = "https://" + text
+    return text
+
+
+# Text and JSON from elsewhere
+#
+# A feed or a server names the encoding of what it sends, and Python knows far more encodings than any of them has a
+# use for: some are no character encodings at all (hex, rot13), some take quadratic time (punycode: minutes for a
+# few hundred KB). Only the ones the web uses are taken; for any other name the caller's own guess applies.
+
+_CHARSETS = frozenset(codecs.lookup(name).name for name in (
+    "utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be", "ascii",
+    *(f"iso8859-{number}" for number in range(1, 17) if number != 12), *(f"cp{number}" for number in range(1250, 1259)),
+    "cp437", "cp850", "cp852", "cp866", "cp874", "koi8-r", "koi8-u", "mac-roman", "mac-cyrillic", "cp932",
+    "shift_jisx0213", "euc_jp", "iso2022_jp", "gb18030", "big5hkscs", "cp950", "cp949"))
+# What goes by one of these names on the web is written in the larger set that grew out of it (as browsers read it).
+_LARGER = {"gb2312": "gb18030", "gbk": "gb18030", "shift_jis": "cp932", "euc_kr": "cp949", "big5": "big5hkscs",
+           "tis-620": "cp874"}
+
+
+def charset(name):
+    """The codec for the encoding a feed or a server names, "" when it is none that text on the web comes in."""
+    name = (name or "").strip().lower()
+    if not name.isascii() or len(name) > 40:
+        return ""
+    for spelling in (name, name.removeprefix("x-"), name.replace("windows-", "cp", 1)):
+        try:
+            found = codecs.lookup(spelling).name
+        except (LookupError, ValueError):
+            continue
+        found = _LARGER.get(found, found)
+        return found if found in _CHARSETS else ""
+    return ""
+
+
+_SURROGATE_ESCAPE = re.compile(r"\\u[dD][89a-fA-F]")
+
+
+def load_json(text):
+    """json.loads for what servers, feeds and media files send. ValueError for everything that cannot be read, also
+    for lists nested a hundred thousand levels deep (RecursionError). JSON can also spell half of a surrogate pair,
+    which is no character: neither SQLite nor GTK takes a text with one, so it becomes a question mark."""
+    try:
+        value = json.loads(text)
+        return _whole_characters(value) if _SURROGATE_ESCAPE.search(text) else value
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+
+
+def whole_text(text):
+    """text without halves of surrogate pairs (see load_json), which cannot be written anywhere."""
+    try:
+        return text if text.isascii() or text.encode("utf-8") else text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _whole_characters(value):
+    if isinstance(value, str):
+        return whole_text(value)
+    if isinstance(value, dict):
+        return {_whole_characters(key): _whole_characters(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_whole_characters(item) for item in value]
+    return value
 
 
 # Logins in addresses
@@ -300,7 +430,10 @@ def mail_link(uri):
     """A mailto: link from a feed as it goes to the mail program: whom to write to and, if the link has one, the
     subject. Mail programs take more from such a link (a text, further recipients, some of them files to attach),
     and that is not for a feed to fill in."""
-    parts = urlsplit(uri.strip())
+    try:
+        parts = urlsplit(uri.strip())
+    except ValueError:
+        return "mailto:"
     address = "".join(c for c in unquote(parts.path) if c.isprintable())
     subject = next((value for key, value in parse_qsl(parts.query) if key.lower() == "subject"), "")
     subject = "".join(c for c in subject if c.isprintable())
@@ -308,7 +441,7 @@ def mail_link(uri):
 
 
 def url_hash(url):
-    return hashlib.sha1((url or "").encode("utf-8")).hexdigest()
+    return hashlib.sha1((url or "").encode("utf-8", "replace")).hexdigest()
 
 
 def clamp(value, low, high):

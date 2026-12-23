@@ -242,7 +242,7 @@ class EpisodeRow(Gtk.Box):
         if self._secondary_action == "download":
             self.ctx.library.download([e.id])
         elif self._secondary_action == "cancel":
-            self.ctx.downloads.cancel(e.id)
+            self.ctx.library.cancel_download(e.id)
 
     def _on_context(self, gesture, _n, x, y):
         gesture.set_state(Gtk.EventSequenceState.CLAIMED)

@@ -154,7 +154,6 @@ class SleepPopover(Gtk.Popover):
         box.append(grid)
         custom = Gtk.Box(spacing=6)
         self.spin = Gtk.SpinButton.new_with_range(1, 600, 1)
-        self.spin.set_value(ctx.settings.get("sleep_minutes") or 15)
         custom.append(self.spin)
         custom.append(label(_("minutes"), ("omp-dim",)))
         start = Gtk.Button(label=_("Start"), css_classes=["omp-primary"])
@@ -178,16 +177,22 @@ class SleepPopover(Gtk.Popover):
         auto = Gtk.Box(spacing=12)
         auto.append(label(_("Turn on automatically at night"), ()))
         auto.append(Gtk.Box(hexpand=True))
-        self.auto = Gtk.Switch(active=bool(ctx.settings.get("sleep_auto_enable")), valign=Gtk.Align.CENTER)
+        self.auto = Gtk.Switch(valign=Gtk.Align.CENTER)
         self.auto.connect("notify::active", lambda s, _p: ctx.settings.set("sleep_auto_enable", s.get_active()))
         auto.append(self.auto)
         box.append(auto)
-        hours = label(_("Between {start}:00 and {end}:00 when you press play (change in Settings)").format(
-            start=ctx.settings.get("sleep_auto_from"), end=ctx.settings.get("sleep_auto_to")), ("caption", "omp-dim"),
-            wrap=True)
-        box.append(hours)
+        self.hours = label("", ("caption", "omp-dim"), wrap=True)
+        box.append(self.hours)
         self.set_child(box)
-        self.connect("show", lambda _p: self.sync())
+        self._show_settings()
+        self.connect("show", lambda _p: (self._show_settings(), self.sync()))
+
+    def _show_settings(self):
+        settings = self.ctx.settings  # each time it opens: the Settings may have changed them
+        self.spin.set_value(settings.get("sleep_minutes") or 15)
+        self.auto.set_active(bool(settings.get("sleep_auto_enable")))
+        self.hours.set_text(_("Between {start}:00 and {end}:00 when you press play (change in Settings)").format(
+            start=settings.get("sleep_auto_from"), end=settings.get("sleep_auto_to")))
 
     def sync(self):
         sleep = self.ctx.player.sleep
@@ -238,7 +243,11 @@ class VolumePopover(Gtk.Popover):
         self.scale.connect("value-changed", self._changed)
         box.append(self.scale)
         self.set_child(box)
-        self.connect("show", lambda _p: self.scale.set_value(ctx.player.volume))
+        self.connect("show", lambda _p: self.sync())
+
+    def sync(self):
+        self.scale.set_value(self.ctx.player.volume)
+        self._changed(self.scale)  # also when the scale is there already and says nothing (0 at first)
 
     def _changed(self, scale):
         value = int(scale.get_value())

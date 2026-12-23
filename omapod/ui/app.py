@@ -4,6 +4,7 @@ pages and widgets use to reach the library, the player and navigation."""
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
@@ -27,7 +28,7 @@ from ..net.downloads import DownloadManager
 from ..player.controller import PlayerController
 from ..player.ipc import ControlServer
 from ..sync.service import SyncService
-from ..util import mail_link, now_s
+from ..util import due, feed_address, mail_link, now_s
 
 ROOT_PAGES = ("home", "queue", "inbox", "episodes", "favorites", "subscriptions", "downloads", "history",
               "statistics", "add", "search")
@@ -35,7 +36,6 @@ ROOT_PAGES = ("home", "queue", "inbox", "episodes", "favorites", "subscriptions"
 PREPARED_PAGES = ("home", "queue", "inbox", "episodes", "favorites", "subscriptions", "downloads", "history",
                   "statistics")
 PREPARE_AFTER_MS = 300
-SUBSCRIBE_SCHEMES = ("podcast://", "itpc://", "pcast://", "feed://", "antennapod-subscribe://")
 
 
 def preload_modules():
@@ -197,7 +197,7 @@ class OmaPodApp(Adw.Application):
         for file in files:
             uri = file.get_uri() or ""
             path = file.get_path()
-            if path and path.lower().endswith((".opml", ".xml")) and os.path.exists(path):
+            if path and os.path.exists(path):
                 from .pages.add import import_opml_file
 
                 import_opml_file(self, path)
@@ -274,7 +274,7 @@ class OmaPodApp(Adw.Application):
         if self._refresh_due():
             self.refresh_all(only_due=False)
         # The window coming up has usually started one already.
-        if self.settings.get("sync_provider") and now_s() - int(self.settings.get("sync_last_attempt") or 0) >= 30:
+        if self.settings.get("sync_provider") and due(self.settings.get("sync_last_attempt"), 30):
             self.sync_now()
         self._auto_backup()
         return False
@@ -283,15 +283,13 @@ class OmaPodApp(Adw.Application):
         interval = int(self.settings.get("refresh_interval_min") or 0)
         if interval <= 0:
             return False
-        last = int(self.db.get_meta("last_refresh_all", "0") or 0)
-        return now_s() - last >= interval * 60
+        return due(self.db.get_meta("last_refresh_all", "0"), interval * 60)
 
     def _periodic(self):
         if self._refresh_due() and not self.library.refreshing:
             self.refresh_all()
         if self.settings.get("sync_provider"):
-            last = int(self.settings.get("sync_last_attempt") or 0)
-            if now_s() - last >= 30 * 60:
+            if due(self.settings.get("sync_last_attempt"), 30 * 60):
                 self.sync_now()
             elif self.sync.poll_due() and not self.player.plays_here():
                 # Where the phone stopped shows up in the player and the bar without a full sync.
@@ -303,7 +301,7 @@ class OmaPodApp(Adw.Application):
             return
         self._check_for_update()
         # Back at the computer: fetch what happened on the other devices meanwhile.
-        if self.settings.get("sync_provider") and now_s() - int(self.settings.get("sync_last_attempt") or 0) >= 120:
+        if self.settings.get("sync_provider") and due(self.settings.get("sync_last_attempt"), 120):
             self.sync_now()
 
     def _check_for_update(self):
@@ -369,7 +367,7 @@ class OmaPodApp(Adw.Application):
     def _auto_backup(self):
         if not self.settings.get("auto_db_export"):
             return
-        if now_s() - int(self.settings.get("auto_db_export_last") or 0) < 3 * 86400:
+        if not due(self.settings.get("auto_db_export_last"), 3 * 86400):
             return
         from .preferences import export_database
 
@@ -382,7 +380,7 @@ class OmaPodApp(Adw.Application):
             for old in backups[:-5]:
                 old.unlink()
             self.settings.set("auto_db_export_last", now_s())
-        except OSError as error:
+        except (OSError, sqlite3.Error) as error:
             self.toast(_("Automatic database backup failed: {error}").format(error=error))
 
     # ------------------------------------------------------------ navigation
@@ -474,12 +472,16 @@ class OmaPodApp(Adw.Application):
         self.settings.set("last_page", name)
 
     def show_feed(self, feed_id):
+        if self.db.get_feed(feed_id) is None:  # unsubscribed meanwhile, or a number typed on the command line
+            return
         from .pages.feed import FeedPage
 
         self.window.push(FeedPage(self, feed_id))
         self.window.rail.select_feed(feed_id)
 
     def show_episode(self, episode_id):
+        if self.db.get_episode(episode_id, full=False) is None:
+            return
         from .pages.episode import EpisodePage
 
         self.window.push(EpisodePage(self, episode_id))
@@ -735,26 +737,18 @@ class OmaPodApp(Adw.Application):
     # ------------------------------------------------------------ subscribing
 
     def subscribe_from_uri(self, uri):
-        """podcast://, itpc://, feed:// and plain http(s) feed links open as a preview."""
-        url = uri
-        for scheme in SUBSCRIBE_SCHEMES:
-            if url.lower().startswith(scheme):
-                rest = url[len(scheme):]
-                if scheme == "antennapod-subscribe://":
-                    from urllib.parse import unquote
-
-                    rest = unquote(rest)
-                url = rest if rest.startswith("http") else "https://" + rest
-                break
-        if not url.startswith(("http://", "https://")):
-            return
-        self.preview_url(url)
+        """podcast://, itpc://, feed: and plain http(s) links to a podcast open as a preview."""
+        url = feed_address(uri)
+        if url:
+            self.preview_url(url)
+        else:
+            self.toast(_("This is not a valid web address."))
 
     def preview_url(self, url, username="", password="", on_done=None):
         from ..net.search import resolve_feed_url
 
         def work():
-            feed_url = resolve_feed_url(url)
+            feed_url = resolve_feed_url(feed_address(url) or url)
             return self.library.preview(feed_url, username, password)
 
         def done(feed_id):

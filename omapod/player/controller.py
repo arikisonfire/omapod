@@ -20,8 +20,8 @@ from ..events import bus
 from ..feeds import chapters as chapter_utils
 from ..i18n import _
 from ..models import PLAYED, VOLUME_ADAPTATIONS
-from ..net.http import auth_allowed
-from ..util import fmt_clock, fmt_speed, plain_address
+from ..net.http import auth_allowed, wire_address
+from ..util import clamp_ms, fmt_clock, fmt_speed, plain_address
 from .mpv import Mpv, MpvError
 
 SKIP_SILENCE_FILTER = ("@skipsilence:lavfi=[silenceremove=start_periods=0:stop_periods=-1:stop_duration=0.4:"
@@ -30,6 +30,7 @@ TICK_MS = 500
 SAVE_EVERY_MS = 5000
 FADE_MS = 10000
 SYNC_WAIT_MS = 5000  # longest wait for other devices' positions before playback starts anyway
+BROKEN_AGAIN_MS = 10000  # a stream that ends this close to where it ended before is over
 
 
 class PlayerController:
@@ -62,6 +63,9 @@ class PlayerController:
         self._skip_silence_on = False
         self._ending = False
         self._want_play = False
+        self._opened_at = 0  # the position mpv was told to start the current file at
+        self._streams = False
+        self._broke_at = None  # where the stream ended too early the last time
         self._chapter_token = 0
         # sync_check(done, follow) fetches other devices' positions before playback starts and calls done() on
         # the main loop; it returns False when there is nothing to wait for (set by the app).
@@ -69,6 +73,7 @@ class PlayerController:
         self._play_token = None
         self._awaiting_sync = False
         settings.connect(self._on_setting)
+        bus.subscribe("episodes-changed", self._on_episodes_changed)
 
     # ------------------------------------------------------------ helpers
 
@@ -131,6 +136,17 @@ class PlayerController:
             "error": self.error,
         }
 
+    def _on_episodes_changed(self, ids=None):
+        if self.episode is not None and (ids is None or self.episode.id in ids) and self._reread():
+            self._emit_state()
+
+    def _reread(self):
+        """Takes the episode as the library has it by now. True if the window and the bar show something else then."""
+        before = self.episode
+        self.episode = self.library.db.get_episode(before.id) or before
+        return any(getattr(self.episode, name) != getattr(before, name)
+                   for name in ("title", "favorite", "file_path", "media_url"))
+
     def _emit_state(self):
         bus.emit("player-state", self.state())
 
@@ -145,10 +161,11 @@ class PlayerController:
         if not Mpv.available():
             self._fail(_("mpv is not installed. Install it with: sudo pacman -S mpv"))
             return False
-        self.paths.runtime.mkdir(parents=True, exist_ok=True)
-        self.mpv = Mpv(self.paths.mpv_socket, self._on_mpv_message, log_path=str(self.paths.cache / "mpv.log"))
+        if self.mpv is not None:
+            self.mpv.kill()  # whatever is left of it
+        mpv = self.mpv = Mpv(lambda message: self._on_mpv_message(mpv, message))
         try:
-            self.mpv.start(volume=self.volume)
+            mpv.start(volume=self.volume)
         except (MpvError, OSError) as error:
             self.mpv = None
             self._fail(_("Could not start mpv: {error}").format(error=error))
@@ -162,33 +179,35 @@ class PlayerController:
         self.loaded = False
         return True
 
-    def _on_mpv_message(self, message):
-        """Called from mpv's reader thread."""
+    def _on_mpv_message(self, mpv, message):
+        """Called from the reader thread of that mpv."""
         if message.get("event") == "property-change" and message.get("name") == "time-pos":
-            self._raw_pos = message.get("data")
+            if mpv is self.mpv:
+                self._raw_pos = message.get("data")
             return
-        GLib.idle_add(self._handle_mpv, message)
+        GLib.idle_add(self._handle_mpv, mpv, message)
 
-    def _handle_mpv(self, message):
+    def _handle_mpv(self, mpv, message):
+        if mpv is not self.mpv:
+            return False  # the last words of one that is replaced by now
         event = message.get("event")
         if event == "property-change":
             name, data = message.get("name"), message.get("data")
             if name == "duration" and data:
-                self.duration = int(data * 1000)
+                self.duration = clamp_ms(data * 1000)
                 self._emit_position()
-            elif name == "pause" and data is not None and self.loaded:
-                if data and self.status == "playing":
-                    self._on_paused()
-                elif not data and self.status in ("paused", "loading"):
-                    self._on_playing()
+            elif name == "pause" and data is not None:
+                self._on_pause_property(bool(data))
             elif name == "paused-for-cache":
                 self.buffering = bool(data)
                 self._emit_state()
             elif name == "chapter-list" and self.episode is not None and self.loaded:
                 self._load_chapters(chapter_utils.from_mpv(data))
-        elif event == "file-loaded":
+        elif event == "file-loaded" and not self._ending:
             self.loaded = True
             self.error = ""
+            if self.position != self._opened_at:  # moved while the file was still being opened
+                self._seek_mpv()
             self._raw_pos = self.position / 1000
             self._counted_until = self.position
             if self._want_play:
@@ -201,26 +220,53 @@ class PlayerController:
         elif event == "end-file":
             reason = message.get("reason")
             if reason == "eof" and self.loaded and not self._ending:
+                self._update_position()
                 self.loaded = False
-                self._on_ended()
-            elif reason == "error":
+                if self._broke_off():
+                    self._halt()
+                    self._open(True, again=True)
+                else:
+                    self._on_ended()
+            elif reason == "error" and not self._ending:
                 self.loaded = False
                 detail = message.get("file_error") or ""
                 self._fail(_("The media file could not be played.") + (f" ({detail})" if detail else ""))
         elif event == "omapod-mpv-exit":
+            self._halt()
+            mpv.kill()
             self.mpv = None
             self.loaded = False
-            if self.status in ("playing", "loading"):
-                self.status = "paused"
-                self._stop_tick()
-                self._emit_state()
         return False
+
+    def _on_pause_property(self, paused):
+        """mpv was paused or goes on. That is what omaPOD told it to, or a key was pressed in its video window. After
+        pausing and playing in quick succession, the first message is outdated when it gets here: mpv is asked."""
+        if paused != self._want_play or self.mpv.get("pause", paused) != paused:
+            return
+        self._want_play = not paused
+        if self.loaded and paused:
+            self._on_paused()
+        elif self.loaded:
+            self._on_playing()
+
+    def _broke_off(self):
+        """Whether a stream that is over ended too early. When the network goes, mpv plays what it has and then
+        reports the same as at the end of an episode, which would be marked as played (and deleted, or gone from the
+        queue) in the middle. The length can be an estimate, though: a second end at the same place is the end."""
+        if not self._streams or self.position >= self.duration - min(30000, self.duration // 10):
+            return False
+        before, self._broke_at = self._broke_at, self.position
+        return before is None or self.position > before + BROKEN_AGAIN_MS
+
+    def _halt(self):
+        """Playback stops where it is, or does not start: paused, failed, or without a player."""
+        self._want_play = False
+        if self.status in ("playing", "loading"):
+            self._on_paused()
 
     def _fail(self, text):
         self.error = text
-        if self.status in ("playing", "loading"):
-            self.status = "paused"
-        self._stop_tick()
+        self._halt()
         self._emit_state()
         bus.emit("message", text, "error")
 
@@ -233,7 +279,7 @@ class PlayerController:
             return
         try:
             episode = self.library.db.get_episode(int(value))
-        except ValueError:
+        except (ValueError, OverflowError):  # an imported library can name anything
             episode = None
         if episode is None or not episode.has_media or episode.is_played:
             return
@@ -255,10 +301,13 @@ class PlayerController:
         self.error = ""
         self._played_this_session = False
         self._listened = 0
+        self._broke_at = None
 
     def play_episode(self, episode_id, start=True, start_at=None, checked=False):
         if not checked:
-            self._cancel_wait()  # this choice replaces a start that is still waiting
+            if self._awaiting_sync:  # this choice replaces a start that is still waiting
+                self._cancel_wait()
+                self._halt()
             if start and start_at is None and self._wait_for_sync(
                     lambda: self.play_episode(episode_id, start, start_at, checked=True), follow=False):
                 return True
@@ -275,7 +324,7 @@ class PlayerController:
             return True
         self._set_episode(episode)
         if start_at is not None:
-            self.position = max(0, int(start_at))
+            self.position = clamp_ms(start_at)
         return self._open(start)
 
     def _source(self):
@@ -289,8 +338,8 @@ class PlayerController:
             self.library.db.update_episode(episode.id, file_path="", downloaded_at=0)
             episode.file_path, episode.downloaded_at = "", 0
             bus.emit("episodes-changed", {episode.id})
-        url = plain_address(episode.media_url)  # the only login mpv gets is the podcast's own, added below
-        try:
+        try:  # the only login mpv gets is the podcast's own, added below
+            url = wire_address(plain_address(episode.media_url))
             parts = urlsplit(url)
         except ValueError:
             return None
@@ -299,28 +348,33 @@ class PlayerController:
         login = self.feed.login if self.feed is not None else None
         if login and auth_allowed(self.feed.url, url):
             # Only for the podcast's own server, and as user:password in the address, not as a header: ffmpeg
-            # sends a header to every host a redirect points to, but address credentials only to that host and
-            # only once it asks for them (401). Media hosts elsewhere never get them, not even when they ask.
+            # sends a header to every host a redirect points to, but address credentials only to that host (with
+            # the first request since 9.1, before that once it asks for them). Media hosts elsewhere never get
+            # them, not even when they ask.
             userinfo = f"{quote(login[0], safe='')}:{quote(login[1] or '', safe='')}@"
             url = urlunsplit(parts._replace(netloc=userinfo + parts.netloc))
         return url
 
-    def _open(self, start):
+    def _open(self, start, again=False):
+        """Opens the episode at its position. again: the same stream once more, after its connection broke."""
         if not self.ensure_mpv():
             return False
+        self._reread()  # it may have been downloaded meanwhile
         episode = self.episode
         if self.feed is not None and self.feed.skip_intro > 0 and self.position < self.feed.skip_intro * 1000:
             self.position = self.feed.skip_intro * 1000
             bus.emit("message", _("Skipped the first {n} s").format(n=self.feed.skip_intro), "info")
-        self.start_position = self.position
         url = self._source()
         if url is None:
+            self._stop_mpv()  # the episode before may still be playing
             if episode.is_local and not chosen_folder(episode.feed_url):
                 self._fail(_("Choose this folder under Add podcast → Add local folder to use it on this computer."))
             else:
                 self._fail(_("The episode's file is gone.") if episode.is_local
                            else _("The episode's address is not a web address, so omaPOD does not open it."))
             return False
+        self._streams = not episode.file_path
+        self._opened_at = self.position
         options = {"start": f"{self.position / 1000:.3f}"}
         if episode.is_video:
             self.mpv.set("vid", "auto")
@@ -346,12 +400,12 @@ class PlayerController:
         self.library.db.set_meta("current_episode", episode.id)
         if episode.is_new:
             self.library.remove_from_inbox([episode.id])
-        if start:
+        if start and not again:
             self._maybe_auto_sleep()
-            self._start_tick()
         self._emit_state()
         self._emit_position()
-        self._load_chapters(None)
+        if not again:
+            self._load_chapters(None)
         return True
 
     def _apply_skip_silence(self):
@@ -414,14 +468,9 @@ class PlayerController:
 
     def pause(self):
         self._cancel_wait()
-        if self.mpv is None or not self.loaded:
-            if self.status != "idle":
-                self.status = "paused"
-                self._emit_state()
-            return
-        self._want_play = False
-        self.mpv.set("pause", True)
-        self._on_paused()
+        if self.mpv is not None:
+            self.mpv.set("pause", True)  # also when it is still opening the file
+        self._halt()
 
     def toggle(self):
         if self.status in ("playing", "loading"):
@@ -454,10 +503,7 @@ class PlayerController:
         return True
 
     def _cancel_wait(self):
-        if self._awaiting_sync:
-            self._play_token, self._awaiting_sync = None, False
-            if self.status == "loading" and not self.loaded:
-                self.status = "paused" if self.episode is not None else "idle"
+        self._play_token, self._awaiting_sync = None, False
 
     def adopt_remote(self, episode_id, position_ms, kind):
         """Sync applied another device's newer position to the loaded episode; follow it unless playing here."""
@@ -471,15 +517,9 @@ class PlayerController:
             return True
         if abs(int(position_ms) - int(self.position)) < 1000:
             return False
-        self.position = self.start_position = max(0, int(position_ms))
+        self.position = self.start_position = clamp_ms(position_ms)
         self.episode.position = self.position
-        self._counted_until = self.position
-        self._raw_pos = self.position / 1000
-        if self.mpv is not None and self.loaded:
-            try:
-                self.mpv.command("seek", f"{self.position / 1000:.3f}", "absolute+exact")
-            except MpvError:
-                pass
+        self._seek_mpv()
         self.chapter_index = chapter_utils.index_at(self.chapters, self.position)
         self._emit_position()
         self._emit_state()
@@ -494,16 +534,10 @@ class PlayerController:
         episode = self.library.db.get_episode(int(episode_id))
         if episode is None or not episode.has_media or episode.is_played:
             return False
-        if self.episode is not None:
-            self._update_position()
-            self._save_position()
+        self._update_position()
+        self._save_position()
         self._stop_tick()
-        if self.mpv is not None and self.mpv.alive and self.loaded:
-            self._ending = True  # the old file goes; nothing ended
-            try:
-                self.mpv.command("stop")
-            except MpvError:
-                pass
+        self._stop_mpv()  # the old file goes; nothing ended
         self._set_episode(episode)
         if not self._awaiting_sync:
             self.status = "paused"
@@ -518,7 +552,7 @@ class PlayerController:
             return
         self.status = "playing"
         self._played_this_session = True
-        self._counted_until = self.position
+        self.start_position = self._counted_until = self.position
         self._last_save = time.monotonic()
         self._start_tick()
         self._emit_state()
@@ -540,15 +574,9 @@ class PlayerController:
         """Stop and unload (AntennaPod's 'no media playing'). Without save, the position stays as it is in the
         library (another device set it)."""
         self._cancel_wait()
-        if self.episode is not None and save:
-            self._update_position()
-            self._save_position()
-        if self.mpv is not None and self.mpv.alive:
-            self._ending = True
-            try:
-                self.mpv.command("stop")
-            except MpvError:
-                pass
+        if save:
+            self._keep_position()
+        self._stop_mpv()
         self._stop_tick()
         self.episode = None
         self.feed = None
@@ -561,24 +589,44 @@ class PlayerController:
         self._emit_state()
         self._emit_position()
 
+    def _stop_mpv(self):
+        """Unloads the file, or gives up opening it. What mpv says about it from now on counts no more."""
+        self._ending = True
+        if self.mpv is not None:
+            try:
+                self.mpv.command("stop")
+            except MpvError:
+                pass
+
+    def _keep_position(self):
+        if self.status == "playing":
+            self._on_paused()  # tells the other devices, too
+        else:
+            self._update_position()
+            self._save_position()
+
     def seek(self, position_ms):
         if self.episode is None:
             return
-        position_ms = max(0, int(position_ms))
+        self.position = clamp_ms(position_ms)
         if self.duration:
-            position_ms = min(position_ms, max(0, self.duration - 500))
-        self.position = position_ms
-        self._counted_until = position_ms
-        self._raw_pos = position_ms / 1000
-        if self.mpv is not None and self.loaded:
-            try:
-                self.mpv.command("seek", f"{position_ms / 1000:.3f}", "absolute+exact")
-            except MpvError:
-                pass
+            self.position = min(self.position, max(0, self.duration - 500))
+        # Heard again from here on: the other devices are told so, though it is less than they know.
+        self.start_position = min(self.start_position, self.position)
+        self._seek_mpv()
         self.chapter_index = chapter_utils.index_at(self.chapters, self.position)
         self._save_position()
         self._emit_position()
         self._emit_state()
+
+    def _seek_mpv(self):
+        self._counted_until = self.position
+        self._raw_pos = self.position / 1000
+        if self.mpv is not None and self.loaded:  # else the file starts there (see "file-loaded")
+            try:
+                self.mpv.command("seek", f"{self.position / 1000:.3f}", "absolute+exact")
+            except MpvError:
+                pass
 
     def seek_relative(self, delta_ms):
         self._update_position()
@@ -740,7 +788,7 @@ class PlayerController:
 
     def _update_position(self):
         if self._raw_pos is not None and self.loaded:
-            self.position = int(self._raw_pos * 1000)
+            self.position = clamp_ms(self._raw_pos * 1000)
 
     def _tick(self):
         entry_id = self._tick_id
@@ -827,7 +875,7 @@ class PlayerController:
                 episode = self.library.db.get_episode(self.episode.id, full=False)
                 self.library.playback_finished(episode, self.start_position, ended=True, skipped=False,
                                                playing_next=False, played=True)
-                self.stop()
+                self.stop(save=False)
                 bus.emit("message", _("Sleep timer: playback stopped"), "info")
                 return
         self._advance(ended=True, skipped=False)
@@ -847,18 +895,15 @@ class PlayerController:
                 self._set_episode(next_episode)
                 self._open(bool(self.settings.get("continuous_playback")))
                 return
-        self.stop()
+        self.stop(save=False)
         if skipped:
             bus.emit("message", _("This was the last episode in the queue"), "info")
 
     def shutdown(self):
-        if self.episode is not None:
-            self._update_position()
-            if self.status == "playing":
-                self._on_paused()
-            else:
-                self._save_position()
-        self._stop_tick()
-        if self.mpv is not None:
-            self.mpv.quit()
-            self.mpv = None
+        try:
+            self._keep_position()
+        finally:  # whatever goes wrong, nothing keeps playing
+            self._stop_tick()
+            if self.mpv is not None:
+                self.mpv.quit()
+                self.mpv = None

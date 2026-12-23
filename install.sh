@@ -46,15 +46,44 @@ case "$SRC/" in
   "$HOME/.config/omarchy/plugins/"*) link=1 ;;
 esac
 
+# Makes what it reads the content of a file, whole or not at all. A link of that name is replaced, not followed.
+write_file() {
+  local new
+  new="$(mktemp "$1.XXXXXXXX")"
+  if ! { cat > "$new" && chmod "${2:-644}" "$new" && mv -fT "$new" "$1"; }; then
+    rm -f "$new"
+    return 1
+  fi
+}
+
+# Launcher and timer have names that something else could use as well. Lists in `foreign` those that are there and do
+# not say that they are omaPOD's: they are neither written nor removed.
+LAUNCHER_TEXT="-m omapod"
+UNIT_TEXT="Description=Refresh omaPOD podcasts"
+foreign=()
+check_ours() {
+  if { [ -e "$1" ] || [ -L "$1" ]; } && ! grep -qsF -- "$2" "$1"; then foreign+=("$1"); fi
+}
+
 if [ "$uninstall" = 1 ]; then
-  systemctl --user disable --now omapod-refresh.timer 2>/dev/null || true
-  rm -f "$UNITS/omapod-refresh.timer" "$UNITS/omapod-refresh.service"
-  systemctl --user daemon-reload 2>/dev/null || true
-  rm -rf "$APP_DIR" "$BIN" "$DESKTOP" "$ICON" "${XDG_CACHE_HOME:-$HOME/.cache}/omapod"
-  # Undo what xdg-mime default wrote; through a possible symlink (dotfile managers), so it stays one.
+  check_ours "$UNITS/omapod-refresh.timer" "$UNIT_TEXT"
+  check_ours "$UNITS/omapod-refresh.service" "$UNIT_TEXT"
+  if [ "${#foreign[@]}" = 0 ]; then
+    systemctl --user disable --now omapod-refresh.timer 2>/dev/null || true
+    rm -f "$UNITS/omapod-refresh.timer" "$UNITS/omapod-refresh.service"
+    systemctl --user daemon-reload 2>/dev/null || true
+  fi
+  units_left="${#foreign[@]}"
+  check_ours "$BIN" "$LAUNCHER_TEXT"
+  if [ "${#foreign[@]}" = "$units_left" ]; then rm -f "$BIN"; fi
+  if [ "${#foreign[@]}" -gt 0 ]; then echo "Left what is not omaPOD's: ${foreign[*]}"; fi
+  rm -rf "$APP_DIR" "$DESKTOP" "$ICON" "${XDG_CACHE_HOME:-$HOME/.cache}/omapod"
+  # Undo what xdg-mime default wrote; behind a possible symlink (dotfile managers), so it stays one.
   if [ -f "$MIMEAPPS" ] && grep -qE "$LINKS" "$MIMEAPPS"; then
-    kept="$(grep -vE "$LINKS" "$MIMEAPPS" || true)"
-    printf '%s\n' "$kept" > "$MIMEAPPS"
+    file="$(readlink -f "$MIMEAPPS")"
+    mode="$(stat -c %a "$file")"
+    kept="$(grep -vE "$LINKS" "$file")" || [ $? = 1 ]  # 1: no other line is left; more: it could not be read
+    printf '%s' "${kept:+$kept$'\n'}" | write_file "$file" "$mode"
   fi
   if [ -e "$PLUGIN_DIR/.git" ]; then
     # Installed from the Omarchy plugin marketplace: a git clone this script did not create.
@@ -85,6 +114,17 @@ if [ "${#missing[@]}" -gt 0 ]; then
   exit 1
 fi
 
+check_ours "$BIN" "$LAUNCHER_TEXT"
+if [ "$timer" = 1 ]; then
+  check_ours "$UNITS/omapod-refresh.timer" "$UNIT_TEXT"
+  check_ours "$UNITS/omapod-refresh.service" "$UNIT_TEXT"
+fi
+if [ "${#foreign[@]}" -gt 0 ]; then
+  echo "In the way, and not omaPOD's: ${foreign[*]}" >&2
+  echo "Nothing was installed. Move it away, then run this again." >&2
+  exit 1
+fi
+
 mkdir -p "$(dirname "$BIN")" "$(dirname "$DESKTOP")" "$(dirname "$ICON")" "$HOME/.config"
 if [ "$link" = 1 ]; then
   rm -rf "$APP_DIR"
@@ -101,19 +141,18 @@ fi
 
 # Quoted with %q: a home folder with spaces or quotes must not break the script. Bytecode goes to the cache,
 # never next to the code: in the plugins folder every new file makes the shell reload all plugins.
-cat > "$BIN" <<SH
+write_file "$BIN" 755 <<SH
 #!/usr/bin/env bash
 export PYTHONPYCACHEPREFIX="\${XDG_CACHE_HOME:-\$HOME/.cache}/omapod/pycache"
 export PYTHONPATH=$(printf %q "$APP_DIR")\${PYTHONPATH:+:\$PYTHONPATH}
 exec python3 -P -m omapod "\$@"
 SH
-chmod +x "$BIN"
 
 template="$(<"$SRC/data/$APP_ID.desktop.in")"
 exec_bin="$BIN"
 [[ "$BIN" == *[[:space:]]* ]] && exec_bin="\"$BIN\""  # the desktop entry spec wants such paths quoted
-printf '%s\n' "${template//@BIN@/"$exec_bin"}" > "$DESKTOP"
-cp "$SRC/data/$APP_ID.svg" "$ICON"
+printf '%s\n' "${template//@BIN@/"$exec_bin"}" | write_file "$DESKTOP"
+write_file "$ICON" < "$SRC/data/$APP_ID.svg"
 command -v update-desktop-database >/dev/null && update-desktop-database "$HOME/.local/share/applications" || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -q -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 echo "Installed omaPOD: run 'omapod' or open it from the app launcher."
@@ -139,18 +178,18 @@ fi
 
 if [ "$timer" = 1 ]; then
   mkdir -p "$UNITS"
-  cat > "$UNITS/omapod-refresh.service" <<UNIT
+  write_file "$UNITS/omapod-refresh.service" <<UNIT
 [Unit]
-Description=Refresh omaPOD podcasts
+$UNIT_TEXT
 
 [Service]
 Type=oneshot
 # %h is the home folder; quoted, so spaces in it cannot split the command.
 ExecStart="%h/${BIN#"$HOME"/}" --refresh
 UNIT
-  cat > "$UNITS/omapod-refresh.timer" <<UNIT
+  write_file "$UNITS/omapod-refresh.timer" <<UNIT
 [Unit]
-Description=Refresh omaPOD podcasts every hour
+$UNIT_TEXT every hour
 
 [Timer]
 OnCalendar=hourly

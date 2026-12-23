@@ -27,6 +27,7 @@ import time
 import traceback
 from datetime import datetime, timezone
 
+from ..config import SHARED_SYNC_RESET
 from ..events import bus
 from ..i18n import _, ngettext
 from ..models import FEED_PREVIEW, FEED_SUBSCRIBED, LOCAL_PREFIX, NEW, PLAYED, UNPLAYED
@@ -41,6 +42,15 @@ HISTORY_REPAIR = 2
 EXPECTED_ERRORS = (SyncError, OSError, ValueError, KeyError)
 # Podcasts a server may add in one run. Far beyond any library; a broken or hostile server could name millions.
 MAX_NEW_SUBSCRIPTIONS = 5000
+# What each part of a sync remembers of the account it ran for. All of it starts anew with another account.
+ACCOUNT_RESET = {"sync_last_subscriptions": 0, "sync_last_actions": 0, "sync_last_attempt": 0,
+                 "sync_last_success": None, "sync_last_error": "", "mirror_downloads_ready": False,
+                 "remote_downloads_ready": False, "remote_downloads_seen": False, **SHARED_SYNC_RESET}
+DAY = 86400
+
+
+class AccountChanged(Exception):
+    """The user logged out, or in to another account, while a sync was under way."""
 
 
 def provider_from_credentials(creds):
@@ -80,13 +90,29 @@ def parse_timestamp(value):
             return None
     if stamp.tzinfo is None:
         return stamp.replace(tzinfo=timezone.utc)
-    return stamp.astimezone(timezone.utc)
+    try:
+        return stamp.astimezone(timezone.utc)
+    except OverflowError:  # the first or the last day there is, in another time zone
+        return None
 
 
 def epoch(value):
     """An episode action's time in epoch seconds, 0 when unknown."""
     stamp = parse_timestamp(value)
-    return int(stamp.timestamp()) if stamp is not None else 0
+    return max(0, int(stamp.timestamp())) if stamp is not None else 0
+
+
+def sane(when):
+    """A time in epoch seconds, or 0 for one more than a day ahead. That comes from a device whose clock is wrong, and
+    taken for real, nothing that happens in the years until then would count any more."""
+    return when if when <= now_s() + DAY else 0
+
+
+def rank(action):
+    """Sorts episode actions by their time: one without a time first, then those of a clock that is ahead (see sane),
+    then the others."""
+    when = epoch(action.get("timestamp"))
+    return (0 if not when else 2 if sane(when) else 1), when
 
 
 def is_mark(action):
@@ -103,6 +129,7 @@ def listening_times(actions):
         when = epoch(action.get("timestamp"))
         if not when:
             continue
+        when = sane(when) or now_s()
         if is_mark(action):
             marked = min(marked, when) if marked else when
         else:
@@ -113,9 +140,10 @@ def listening_times(actions):
 def history_time(episode, heard, marked):
     """completed_at (the history's time) after another device played an episode: when it was last heard
     anywhere. Being marked as played only counts while nothing else is known."""
+    known = sane(episode.completed_at)
     if heard:
-        return max(episode.completed_at, heard)
-    return episode.completed_at or marked or now_s()
+        return max(known, heard)
+    return known or marked or now_s()
 
 
 def seen_keys(action):
@@ -206,26 +234,18 @@ def newest_actions(remote, local):
     local_latest = {}
     for action in local:
         key = (action.get("podcast"), action.get("episode"))
-        stamp = parse_timestamp(action.get("timestamp"))
-        current = local_latest.get(key)
-        if current is None or (stamp is not None and (current[0] is None or stamp > current[0])):
-            local_latest[key] = (stamp, action)
+        local_latest[key] = max(local_latest.get(key, (0, 0)), rank(action))
     winners = {}
     for action in remote:
         if str(action.get("action", "")).lower() != "play":
             continue
         if not action.get("podcast") or not action.get("episode"):
             continue
-        key = (action["podcast"], action["episode"])
-        stamp = parse_timestamp(action.get("timestamp"))
-        local_entry = local_latest.get(key)
-        if local_entry and local_entry[0] is not None and (stamp is None or local_entry[0] > stamp):
+        key, when = (action["podcast"], action["episode"]), rank(action)
+        if local_latest.get(key, (0, 0)) > when or (key in winners and winners[key][0] > when):
             continue
-        current = winners.get(key)
-        if current and current[0] is not None and (stamp is None or current[0] > stamp):
-            continue
-        winners[key] = (stamp, action)
-    return [action for _stamp, action in winners.values()]
+        winners[key] = (when, action)
+    return [action for _when, action in winners.values()]
 
 
 class SyncService:
@@ -240,7 +260,10 @@ class SyncService:
         self.db = library.db
         self.settings = settings
         self.credentials = credentials
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # held while talking to the server, so that one thing happens at a time
+        self._account_lock = threading.RLock()  # held while the account changes, and while its bookmarks are written
+        self._running_for = None  # the account run() is busy with
+        self._begun = 0.0  # when the last run() began
         self.running = False
         self._last_pull = 0.0
         self._pull_failed = 0.0
@@ -250,10 +273,40 @@ class SyncService:
     def close(self):
         bus.unsubscribe(self._queue_token)
 
+    def account(self):
+        """The account the settings name right now, () when there is none."""
+        sync = self.credentials.get("sync") if self.settings.get("sync_provider") else {}
+        return tuple(str(sync.get(part) or "") for part in ("provider", "server", "username", "device_id")) if sync else ()
+
+    def set_account(self, sync):
+        """Logs in with these credentials (credentials.json, section sync), or out (None). Whatever was remembered of
+        the account before goes: the first sync with the new one starts from the beginning."""
+        with self._account_lock:
+            self.credentials.set("sync", sync)
+            self._pull_failed = 0.0
+            self.settings.update({"sync_provider": (sync or {}).get("provider", ""), **ACCOUNT_RESET})
+            self.db.sync_clear()
+
     def provider(self):
-        if not self.settings.get("sync_provider"):
-            return None
-        return provider_from_credentials(self.credentials.load())
+        with self._account_lock:
+            provider = provider_from_credentials(self.credentials.load()) if self.settings.get("sync_provider") else None
+            if provider is not None:
+                provider.account = self.account()
+        return provider
+
+    def _check(self, provider):
+        """AccountChanged when the settings name another account by now: what this one's server says no longer counts,
+        and nothing more goes to it."""
+        if self.account() != provider.account:
+            raise AccountChanged
+
+    def _keep(self, provider, **values):
+        """Settings that belong to the account of this sync. Written for another one, that one's first sync would not
+        start from the beginning, and what is subscribed here would never reach it."""
+        with self._account_lock:
+            self._check(provider)
+            for key, value in values.items():
+                self.settings.set(key, value)
 
     def status(self, text):
         bus.emit("sync-state", self.running, text)
@@ -267,6 +320,7 @@ class SyncService:
         ends TLS that is often http://, though the user had typed https://. A server that really has no https
         fails this try and stays as it is, with the warning in the sync settings."""
         sync = self.credentials.get("sync")
+        self._check(provider)
         server = str(sync.get("server") or "")
         candidate = https_upgrade(server)
         if not candidate or self._https_tried == server:
@@ -280,23 +334,34 @@ class SyncService:
             upgraded.get_subscription_changes(int(time.time()))
         except EXPECTED_ERRORS:
             return provider
-        self.credentials.set("sync", {**sync, "server": candidate})
+        with self._account_lock:
+            self._check(provider)
+            self.credentials.set("sync", {**sync, "server": candidate})
+            self._running_for = upgraded.account = self.account()
         upgraded.timeout = provider.timeout
         return upgraded
 
     def run(self, full=False):
-        """Synchronize now. Runs in the calling worker thread. Returns True on success."""
-        provider = self.provider()
-        if provider is None:
+        """Synchronize now. Runs in the calling worker thread. Returns True on success, False also when a sync of the
+        same account is under way already. A light one (pull, push) is waited for."""
+        asked = time.monotonic()
+        if not full and self._running_for and self._running_for == self.account():
             return False
-        if not self._lock.acquire(blocking=False):
-            return False
-        self.running = True
-        self.settings.set("sync_last_attempt", now_s())
+        with self._lock:
+            provider = self.provider()
+            if provider is None or (not full and self._begun > asked):  # another one ran while this one waited
+                return False
+            self._running_for, self._begun = provider.account, time.monotonic()
+            self.running = True
+            try:
+                return self._run(provider, full)
+            finally:
+                self.running, self._running_for = False, None
+
+    def _run(self, provider, full):
         try:
-            if full:
-                self.settings.set("sync_last_subscriptions", 0)
-                self.settings.set("sync_last_actions", 0)
+            self._keep(provider, sync_last_attempt=now_s(),
+                       **({"sync_last_subscriptions": 0, "sync_last_actions": 0} if full else {}))
             self.status(_("Sync started"))
             provider = self._prefer_https(provider)
             provider.login()
@@ -311,25 +376,29 @@ class SyncService:
                 self._sync_favorites(provider)
             provider.logout()
             self._last_pull, self._pull_failed = time.monotonic(), 0.0
-            self.settings.set("sync_last_success", True)
-            self.settings.set("sync_last_error", "")
+            self._keep(provider, sync_last_success=True, sync_last_error="")
             self.running = False
             self.status(_("Synchronization successful"))
             return True
+        except AccountChanged:
+            self.running = False
+            self.status("")
+            return False
         except Exception as error:  # whatever a broken or hostile server causes, it must not stop the app or timer
             if not isinstance(error, EXPECTED_ERRORS):
                 traceback.print_exc()
-            self.settings.set("sync_last_success", False)
             message = str(error) or error.__class__.__name__
-            self.settings.set("sync_last_error", message)
             self.running = False
             self.status(_("Synchronization failed"))
+            try:
+                self._keep(provider, sync_last_success=False, sync_last_error=message)
+            except AccountChanged:
+                return False
+            except OSError:  # a full disk may be the very reason
+                pass
             if self.settings.get("notify_sync_errors"):
                 bus.emit("sync-error", message, isinstance(error, SyncAuthError))
             return False
-        finally:
-            self.running = False
-            self._lock.release()
 
     def pull_due(self, fresh_s=None):
         """Whether fetching other devices' positions is worth it now (not right after one, not while offline)."""
@@ -348,18 +417,20 @@ class SyncService:
     def pull(self, timeout=4, follow=True):
         """Fetch and apply what other devices played, without uploading anything. Runs in a worker thread and
         gives up quickly, so playback that waits for it starts anyway. Returns True when the server answered."""
-        provider = self.provider()
-        last = int(self.settings.get("sync_last_actions") or 0)
-        if provider is None or not last:
-            return False  # the first sync uploads too; it runs as a full sync
         if not self._lock.acquire(timeout=0.5):
             return False  # a full sync is running and does this as well
         try:
+            provider = self.provider()
+            last = int(self.settings.get("sync_last_actions") or 0)
+            if provider is None or not last:
+                return False  # the first sync uploads too; it runs as a full sync
             provider.timeout = timeout
             changes = self._pull(provider, last, follow)
-            self.settings.set("sync_last_actions", changes.timestamp or last)
+            self._keep(provider, sync_last_actions=changes.timestamp or last)
             self._last_pull, self._pull_failed = time.monotonic(), 0.0
             return True
+        except AccountChanged:
+            return False
         except Exception as error:
             if not isinstance(error, EXPECTED_ERRORS):
                 traceback.print_exc()
@@ -381,6 +452,7 @@ class SyncService:
         local = self._local_subscription_urls()
         local_set = set(local)
         changes = provider.get_subscription_changes(last)
+        self._check(provider)
         new_timestamp = changes.timestamp
         pending = self.db.sync_pending("sub")
         # What waits in the queue is checked like everything that goes to the server (util.sync_address).
@@ -431,9 +503,9 @@ class SyncService:
         queued_added = [u for u in queued_added if u not in server_added]
         queued_removed = [u for u in queued_removed if u not in server_removed]
         if queued_added or queued_removed:
-            new_timestamp = provider.upload_subscription_changes(queued_added, queued_removed)
+            new_timestamp = provider.upload_subscription_changes(queued_added, queued_removed) or new_timestamp
         self.db.sync_remove([row_id for row_id, _p in pending])
-        self.settings.set("sync_last_subscriptions", new_timestamp)
+        self._keep(provider, sync_last_subscriptions=new_timestamp)
         if new_feeds or removed_ids:
             bus.emit("feeds-changed", None)
         return new_feeds
@@ -455,16 +527,18 @@ class SyncService:
 
         if int(self.settings.get("history_repair") or 0) < HISTORY_REPAIR:
             self._repair_history(all_actions())
-            self.settings.set("history_repair", HISTORY_REPAIR)
+            self._keep(provider, history_repair=HISTORY_REPAIR)
         # The first time, everything the server knows: what other devices have downloaded right now.
         initial = not self.settings.get("remote_downloads_ready")
-        newly = self._track_downloads(all_actions() if initial else changes.actions, getattr(provider, "device_id", ""))
-        self.settings.set("remote_downloads_ready", True)
+        known = all_actions() if initial else changes.actions
+        self._check(provider)
+        newly = self._track_downloads(known, getattr(provider, "device_id", ""))
+        self._keep(provider, remote_downloads_ready=True)
         if self.settings.get("sync_mirror_downloads"):
             if not self.settings.get("mirror_downloads_ready"):
                 # Just switched on: what is downloaded elsewhere right now, not only what is new.
                 self._download_here(self.db.remote_downloads())
-                self.settings.set("mirror_downloads_ready", True)
+                self._keep(provider, mirror_downloads_ready=True)
             elif not initial:
                 self._download_here(newly)
         self.status(_("Uploading episode changes…"))
@@ -484,17 +558,19 @@ class SyncService:
                     action["guid"] = episode.guid
                 played.append(action)
         uploaded = self._upload_actions(provider, played)
-        self.settings.set("sync_last_actions", uploaded or new_timestamp)
+        self._keep(provider, sync_last_actions=uploaded or new_timestamp)
 
     def _upload_actions(self, provider, extra=()):
         """Upload the actions waiting here (plus extra ones). Returns the server's time, or None when there was
         nothing to upload."""
+        self._check(provider)
         pending = self.db.sync_pending("action")
         # Play actions that another device's newer one has overtaken meanwhile would only set it back: the server
         # keeps the last one uploaded, not the newest.
         seen = self.db.sync_seen(k for _id, payload in pending for k in seen_keys(payload))
         stale = [row_id for row_id, payload in pending if str(payload.get("action", "")).lower() == "play"
-                 and epoch(payload.get("timestamp")) < max((seen.get(k, 0) for k in seen_keys(payload)), default=0)]
+                 and epoch(payload.get("timestamp")) < max((sane(seen.get(k, 0)) for k in seen_keys(payload)),
+                                                           default=0)]
         queued = [action for action in (sendable(payload) for row_id, payload in pending if row_id not in stale)
                   if action is not None] + list(extra)
         timestamp = None
@@ -514,15 +590,17 @@ class SyncService:
         Nothing is downloaded. Returns True when nothing is left waiting."""
         if not self.db.sync_pending("action"):
             return True
-        provider = self.provider()
-        if provider is None:
-            return False
         if not self._lock.acquire(timeout=timeout):
             return False  # a sync still running; it or the next one uploads them
         try:
+            provider = self.provider()
+            if provider is None:
+                return False
             provider.timeout = timeout
             self._upload_actions(provider)
             return True
+        except AccountChanged:
+            return False
         except Exception as error:  # offline, say: the next sync uploads them
             if not isinstance(error, EXPECTED_ERRORS):
                 traceback.print_exc()
@@ -536,7 +614,10 @@ class SyncService:
         late when it waits for Wi-Fi."""
         since = max(0, last - provider.actions_overlap) if last else 0
         changes = provider.get_episode_actions(since)
-        activity = self.db.scalar("SELECT MAX(last_played) FROM episodes", (), 0)  # before anything is applied
+        self._check(provider)
+        # Before anything is applied. A time from the future (see sane) would mean that nothing is followed any more.
+        activity = self.db.scalar("SELECT MAX(last_played) FROM episodes WHERE last_played <= ?",
+                                  ((now_s() + DAY) * 1000,), 0)
         queued = [payload for _id, payload in self.db.sync_pending("action")]
         applied = self._apply_remote(changes.actions, queued)
         if follow:
@@ -565,12 +646,20 @@ class SyncService:
         plays = self._plays_by_episode(remote)
         current = self.library.current_episode_id()
         playing = self._plays_here()
-        seen = self.db.sync_seen(k for action in actions for k in seen_keys(action))
+        seen = self.db.sync_seen(k for action in actions for key in seen_keys(action) for k in (key, "ahead:" + key))
         changed, dequeue, applied, marks = set(), [], [], []
         with self.db.tx() as conn:
             for action in actions:
                 when, keys = epoch(action.get("timestamp")), seen_keys(action)
-                if when and max((seen.get(k, 0) for k in keys), default=0) >= when:
+                if when and not sane(when):
+                    # From a device whose clock is ahead: it counts once, as of now. The server keeps returning it, so
+                    # it is recognized by its time. (Up to 0.1.5 that was remembered like any other.)
+                    if any(seen.get(k) == when for key in keys for k in (key, "ahead:" + key)):
+                        continue
+                    keys, when, ahead = [], now_s(), [("ahead:" + key, when) for key in keys]
+                else:
+                    ahead = []
+                if when and max((sane(seen.get(k, 0)) for k in keys), default=0) >= when:
                     continue  # applied before, or uploaded from here
                 episode = self.db.find_episode_for_sync(action.get("guid"), action.get("episode"),
                                                         action.get("podcast"))
@@ -578,8 +667,9 @@ class SyncService:
                     continue
                 if episode.id == current and playing:
                     continue  # playing here: this computer is ahead and uploads when it pauses
-                if when and episode.last_played > when * 1000:
-                    continue  # heard here since then
+                heard_here = episode.last_played if sane(episode.last_played // 1000) else 0
+                if heard_here > when * 1000:
+                    continue  # heard here since then (or it does not say when)
                 position, total = _seconds(action.get("position", -1)), _seconds(action.get("total", -1))
                 if position is None or total is None:
                     continue
@@ -588,7 +678,7 @@ class SyncService:
                 duration = episode.duration or (total * 1000 if total > 0 else 0)
                 heard, marked = listening_times(plays.get((action.get("podcast"), action["episode"]), []))
                 if heard:
-                    values["last_played"] = max(episode.last_played, heard * 1000)
+                    values["last_played"] = max(heard_here, heard * 1000)
                 if position > 0 and episode.state == NEW:
                     values["state"] = UNPLAYED
                 kind = "marked" if is_mark(action) else "heard"
@@ -600,7 +690,7 @@ class SyncService:
                 if not episode.duration and duration:
                     values["duration"] = duration
                 self.db.update_episode(episode.id, conn=conn, **values)
-                marks += [(key, when) for key in keys]
+                marks += [(key, when) for key in keys] + ahead
                 changed.add(episode.id)
                 applied.append((episode.id, when, values["position"], kind))
             if dequeue:
@@ -646,19 +736,19 @@ class SyncService:
                 if episode is None:
                     continue
                 heard, marked = listening_times(actions)
-                heard_here = episode.last_played // 1000
+                heard_here = sane(episode.last_played // 1000)
                 if heard or heard_here:
                     when = max(heard, heard_here)
                 elif marked:
                     # Only ever marked as played: the earliest time is closest to when it was heard. An entry an
                     # older omaPOD made at sync time is later than that.
-                    when = min(t for t in (episode.completed_at, marked) if t)
+                    when = min(t for t in (sane(episode.completed_at), marked) if t)
                 else:
                     continue
                 values = {}
                 if when != episode.completed_at:
                     values["completed_at"] = when
-                if heard * 1000 > episode.last_played:
+                if heard > heard_here:
                     values["last_played"] = heard * 1000
                 if values:
                     self.db.update_episode(episode.id, conn=conn, **values)
@@ -683,7 +773,8 @@ class SyncService:
                 continue
             if own_device and action.get("device") == own_device:
                 continue  # gpodder.net says which device; Nextcloud does not
-            when = epoch(action.get("timestamp"))
+            # With no time to go by, or that of a clock that is ahead, it is older than whatever else is known.
+            when = sane(epoch(action.get("timestamp"))) or 1
             current = latest.get(action["episode"])
             if current is None or when >= current[0]:
                 latest[action["episode"]] = (when, kind, action)
@@ -691,7 +782,8 @@ class SyncService:
             return []
         # GPodder Sync up to 3.18 throws download reports away; now they arrive.
         self.settings.set("remote_downloads_seen", True)
-        known = self.db.remote_download_states(latest)
+        known = {episode: (state, sane(when)) for episode, (state, when) in
+                 self.db.remote_download_states(latest).items()}
         rows, newly = [], []
         for episode, (when, kind, action) in latest.items():
             downloaded, since = known.get(episode, (None, -1))
@@ -756,8 +848,9 @@ class SyncService:
 
     def _sync_queue(self, provider):
         """The queue has an order, so the newer change wins as a whole. Joining keeps both queues."""
-        local = self._queue_entries()
         remote, etag = provider.get_shared("queue.json")
+        self._check(provider)
+        local = self._queue_entries()
         shared, as_sent = received_entries(remote)
         modified, incoming = now_ms(), False
         if shared is None:
@@ -781,8 +874,7 @@ class SyncService:
             data = {"version": 1, "modified": modified, "device": default_device_id(), "episodes": result}
             if provider.put_shared("queue.json", data, etag) is None:
                 return  # another computer wrote in between; the next run settles it
-        self.settings.update({"queue_sync_base": shared_hash(result),
-                              "queue_sync_local": shared_hash(self._queue_entries())})
+        self._keep(provider, queue_sync_base=shared_hash(result), queue_sync_local=shared_hash(self._queue_entries()))
 
     def _sync_favorites(self, provider):
         """Favorites are a set: what either side added or removed since the last sync wins, nothing is lost."""
@@ -797,8 +889,9 @@ class SyncService:
             return {tuple(plain_address(str(part)) for part in key) for key in keys
                     if isinstance(key, (list, tuple)) and len(key) == 2} if isinstance(keys, list) else set()
 
-        local_items = {shared_key(entry): entry for entry in favorites().values()}
         remote, etag = provider.get_shared("favorites.json")
+        self._check(provider)
+        local_items = {shared_key(entry): entry for entry in favorites().values()}
         shared, as_sent = received_entries(remote)
         shared_items = {shared_key(i): i for i in shared} if shared is not None else None
         before, local_before = remembered("favorites_sync_base"), remembered("favorites_sync_local")
@@ -818,5 +911,5 @@ class SyncService:
             if provider.put_shared("favorites.json", data, etag) is None:
                 return
         now_local = [list(shared_key(entry)) for entry in favorites().values()]
-        self.settings.update({"favorites_sync_base": [list(k) for k in sorted(result)],
-                              "favorites_sync_local": sorted(now_local)})
+        self._keep(provider, favorites_sync_base=[list(k) for k in sorted(result)],
+                   favorites_sync_local=sorted(now_local))

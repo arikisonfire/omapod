@@ -95,6 +95,70 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse(app.exists() or app.is_symlink())
         self.assertTrue((self.plugin / ".git").is_dir())  # removed with omarchy plugin remove
 
+    def test_files_of_other_programs_stay(self):
+        """The launcher and the timer were written over whatever had their name, and removed with it."""
+        launcher = self.home / ".local" / "bin" / "omapod"
+        unit = self.home / ".config" / "systemd" / "user" / "omapod-refresh.service"
+
+        def run(*arguments):
+            done = subprocess.run(["bash", str(ROOT / "install.sh"), *arguments], env=self.env, capture_output=True,
+                                  text=True, stdin=subprocess.DEVNULL, timeout=120)
+            return done.returncode, done.stdout + done.stderr
+
+        for paths, arguments in (((launcher,), ()), ((launcher, unit), ("--timer",)), ((unit,), ("--timer",))):
+            with self.subTest(paths=[path.name for path in paths]):
+                for path in paths:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("something else\n")
+                for arguments, code in ((arguments, 1), (("--uninstall",), 0)):
+                    status, said = run(*arguments)
+                    self.assertEqual(status, code, said)
+                    for path in paths:
+                        self.assertIn(str(path), said)
+                        self.assertEqual(path.read_text(), "something else\n")
+                    self.assertFalse((self.home / ".local" / "share" / "omapod-app").exists())  # nothing half done
+                for path in paths:
+                    path.unlink()
+        self.assertEqual(run("--timer")[0], 0)
+        self.assertNotIn("Left", run("--uninstall")[1])
+        self.assertFalse(launcher.exists() or unit.exists())
+
+    def test_links_with_the_names_of_its_files_are_replaced(self):
+        """Dotfile managers put links there, and so may anything else: writing went through them into another file."""
+        document = self.home / "drawing.svg"
+        document.write_text("a drawing")
+        share = self.home / ".local" / "share"
+        icon = share / "icons" / "hicolor" / "scalable" / "apps" / "io.github.arikisonfire.OmaPod.svg"
+        entry = share / "applications" / "io.github.arikisonfire.OmaPod.desktop"
+        for link in (icon, entry):
+            link.parent.mkdir(parents=True)
+            link.symlink_to(document)
+        self.install()
+        self.assertEqual(document.read_text(), "a drawing")
+        self.assertFalse(icon.is_symlink() or entry.is_symlink())
+        self.assertIn("Exec=" + str(self.home / ".local" / "bin" / "omapod"), entry.read_text())
+        self.assertEqual([oct(path.stat().st_mode & 0o777) for path in (icon, entry)], ["0o644"] * 2)
+
+    def test_the_users_choice_of_apps_is_replaced_in_one_step(self):
+        """Uninstalling emptied the list of default apps and wrote it anew: cut off in between, all of it was gone."""
+        config = self.home / ".config"
+        config.mkdir()
+        real, link = self.home / "dotfiles-mimeapps.list", config / "mimeapps.list"
+        ours = "x-scheme-handler/podcast=io.github.arikisonfire.OmaPod.desktop\n"
+        real.write_text("[Default Applications]\n" + ours + "text/html=browser.desktop\n")
+        real.chmod(0o600)
+        link.symlink_to(real)
+        before = real.stat().st_ino
+        self.install("--uninstall")
+        self.assertEqual(link.read_text(), "[Default Applications]\ntext/html=browser.desktop\n")
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(real.stat().st_mode & 0o777, 0o600)
+        self.assertNotEqual(real.stat().st_ino, before)
+        real.write_text(ours)
+        self.install("--uninstall")
+        self.assertEqual(real.read_text(), "")
+        self.assertEqual(sorted(path.name for path in self.home.glob("*mimeapps*")), ["dotfiles-mimeapps.list"])
+
     def test_help_shows_the_whole_usage(self):
         usage = self.install("--help")
         self.assertIn("--uninstall", usage)

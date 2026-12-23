@@ -13,6 +13,7 @@
  "7 days after finishing": "7 Tage nach dem Anhören",
  "< 1 min": "< 1 Min.",
  "A podcast manager for Omarchy, modelled on AntennaPod.": "Ein Podcast-Manager für Omarchy, nach dem Vorbild von AntennaPod.",
+ "A port is a number from 1 to 65535.": "Ein Port ist eine Zahl von 1 bis 65535.",
  "Add an episode by downloading it, or right-click an episode and choose Add to queue.": "Füge eine Episode hinzu, indem du sie herunterlädst oder per Rechtsklick „Zur Warteschlange hinzufügen“ wählst.",
  "Add downloaded episodes to the queue": "Heruntergeladene Episoden zur Warteschlange hinzufügen",
  "Add local folder": "Lokalen Ordner hinzufügen",
@@ -197,7 +198,6 @@
  "Every 8 hours": "Alle 8 Stunden",
  "Every day": "Täglich",
  "Every hour": "Stündlich",
- "Export database…": "Datenbank exportieren …",
  "Export error: {error}": "Exportfehler: {error}",
  "Export saved favorites to a file": "Gespeicherte Favoriten in eine Datei exportieren",
  "Export successful": "Export erfolgreich",
@@ -215,6 +215,7 @@
  "Feed address": "Feed-Adresse",
  "File URL": "Datei-URL",
  "File type error": "Dateityp-Fehler",
+ "Files of this folder cannot be reached right now, for example because a drive is not connected. Their episodes stay.": "Dateien dieses Ordners sind gerade nicht erreichbar, zum Beispiel weil ein Laufwerk nicht angeschlossen ist. Ihre Episoden bleiben erhalten.",
  "Filter podcasts": "Podcasts filtern",
  "Finished on your other device: {title}": "Auf deinem anderen Gerät zu Ende gehört: {title}",
  "Follow audio": "Audio folgen",
@@ -602,6 +603,7 @@
  "The server connection was lost before completing the download": "Die Verbindung zum Server ist abgebrochen, bevor der Download fertig war",
  "The server is currently unavailable (HTTP {code}).": "Der Server ist gerade nicht erreichbar (HTTP {code}).",
  "The server sent a web page instead of the episode.": "Der Server hat eine Webseite statt der Episode geschickt.",
+ "The server sent an empty file instead of the episode.": "Der Server hat statt der Episode eine leere Datei geschickt.",
  "The server sent far more data than expected.": "Der Server hat viel mehr Daten geschickt als erwartet.",
  "The server took too long to answer.": "Der Server hat zu lange für die Antwort gebraucht.",
  "The server's certificate has changed since you trusted it.": "Das Zertifikat des Servers hat sich geändert, seit du ihm vertraut hast.",
@@ -610,6 +612,7 @@
  "The sync server sent an answer omaPOD does not understand.": "Der Sync-Server hat eine Antwort geschickt, mit der omaPOD nichts anfangen kann.",
  "There are no played downloads.": "Es gibt keine gehörten Downloads.",
  "There is not enough space left on your device.": "Auf dem Gerät ist nicht mehr genug Platz.",
+ "These are the first {n} podcasts in the file. Import it again for the others.": "Das sind die ersten {n} Podcasts aus der Datei. Importiere sie danach noch einmal, um die übrigen hinzuzufügen.",
  "This Nextcloud did not say which account the app password belongs to.": "Diese Nextcloud hat nicht verraten, zu welchem Konto das App-Passwort gehört.",
  "This address does not answer like a Nextcloud. Enter the address your browser shows for it, with the port if there is one.": "Unter dieser Adresse antwortet keine Nextcloud. Gib die Adresse ein, die dein Browser für sie anzeigt, mit dem Port, falls es einen gibt.",
  "This database was exported with a newer version of omaPOD. Update omaPOD first.": "Diese Datenbank stammt aus einer neueren omaPOD-Version. Aktualisiere zuerst omaPOD.",
@@ -618,6 +621,7 @@
  "This file is not an omaPOD database.": "Diese Datei ist keine omaPOD-Datenbank.",
  "This file is too large.": "Diese Datei ist zu groß.",
  "This is not a regular file.": "Das ist keine normale Datei.",
+ "This is not a valid web address.": "Das ist keine gültige Webadresse.",
  "This podcast has no episodes yet.": "Dieser Podcast hat noch keine Episoden.",
  "This podcast needs a username and password.": "Dieser Podcast braucht Benutzername und Passwort.",
  "This podcast's address is not encrypted (http): its username and password travel in plain text, and others on the network can read them.": "Die Adresse dieses Podcasts ist nicht verschlüsselt (http): Benutzername und Passwort gehen im Klartext übers Netz, und andere im Netzwerk können sie mitlesen.",
@@ -671,6 +675,7 @@
  "Visit website": "Website besuchen",
  "Volume": "Lautstärke",
  "Volume adaptation": "Lautstärkeanpassung",
+ "Wait until the running downloads are finished, or cancel them.": "Warte, bis die laufenden Downloads fertig sind, oder brich sie ab.",
  "Waiting for subscriptions refresh…": "Warte auf die Aktualisierung der Abonnements …",
  "Website": "Website",
  "Welcome to omaPOD!": "Willkommen bei omaPOD!",
@@ -713,6 +718,10 @@
  "unknown": "unbekannt",
  "updates disabled": "Aktualisierung aus",
  "{d} d {h} h": "{d} T {h} Std.",
+ "{file} could not be moved. It stays where it was, and omaPOD no longer deletes it.": [
+  "{file} konnte nicht verschoben werden. Die Datei bleibt, wo sie war, und omaPOD löscht sie nicht mehr.",
+  "{n} Dateien konnten nicht verschoben werden. Sie bleiben, wo sie waren, und omaPOD löscht sie nicht mehr."
+ ],
  "{file} is in a folder that other accounts can change, so omaPOD left it where it is.": [
   "{file} liegt in einem Ordner, den andere Konten ändern können, deshalb hat omaPOD die Datei dort gelassen.",
   "{n} Dateien liegen in Ordnern, die andere Konten ändern können, deshalb hat omaPOD sie dort gelassen."
@@ -768,6 +777,10 @@
   "{n} Episoden aus dem Posteingang entfernt."
  ],
  "{n} episodes, {size} on this computer": "{n} Episoden, {size} auf diesem Rechner",
+ "{n} file has a name that is not valid text (UTF-8). Rename it to use it here.": [
+  "{n} Datei hat einen Namen, der kein gültiger Text (UTF-8) ist. Benenne sie um, damit du sie hier nutzen kannst.",
+  "{n} Dateien haben Namen, die kein gültiger Text (UTF-8) sind. Benenne sie um, damit du sie hier nutzen kannst."
+ ],
  "{n} min": "{n} Min.",
  "{n} new episode": [
   "{n} neue Episode",
