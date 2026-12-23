@@ -68,8 +68,15 @@ links (unless you picked another app for them) and, with `--timer`, an hourly re
 ~/.config/omarchy/plugins/io.github.arikisonfire.pod/install.sh --timer
 ```
 
-**Update** with `omarchy plugin update io.github.arikisonfire.pod`. A running omaPOD keeps its version and says
-when a newer one waits for a restart.
+**Update** with:
+
+```bash
+omarchy plugin update io.github.arikisonfire.pod
+omarchy restart shell
+```
+
+The restart loads the new widget. Without it, the running shell keeps the old one until your next login. A running
+omaPOD keeps its version as well and says when a newer one waits for a restart.
 
 **Remove** the extras first, then the plugin. Your library stays in `~/.local/share/omapod` and
 `~/.config/omapod`:
