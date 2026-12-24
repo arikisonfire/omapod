@@ -1,6 +1,10 @@
-"""Bugs in the synchronization found in the review before 0.1.6, a test for each."""
+"""Bugs in the synchronization found in the reviews before 0.1.6 and 0.1.7, a test for each."""
 
+import copy
+import json
 import shutil
+import sqlite3
+import tempfile
 import threading
 import time
 import unittest
@@ -19,7 +23,7 @@ def stamp(seconds):
 FUTURE = "2099-01-01T00:00:00"
 
 
-class Synchronizing(unittest.TestCase):
+class SyncCase(unittest.TestCase):
     def setUp(self):
         self.tmp, self.settings, self.db, self.library = make_env()
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -52,6 +56,12 @@ class Synchronizing(unittest.TestCase):
         feed_id = self.library.subscribe_url(self.feed)
         return {e.guid: e.id for e in self.db.get_episodes(feed_id=feed_id)}
 
+    def numbered(self):
+        """Subscribes, and returns the ids of episodes 1, 2 and 3 (the first has no identifier in the feed)."""
+        self.subscribe()
+        titles = {e.title: e.id for e in self.db.get_episodes()}
+        return [next(titles[title] for title in titles if title.startswith(f"Episode {n}")) for n in (1, 2, 3)]
+
     def runs(self, service):
         self.assertTrue(service.run(), self.settings.get("sync_last_error"))
 
@@ -64,6 +74,8 @@ class Synchronizing(unittest.TestCase):
     def position(self, episode_id):
         return self.db.get_episode(episode_id).position // 1000
 
+
+class Synchronizing(SyncCase):
     # ------------------------------------------------------------ a sync that cannot finish
 
     def test_a_disk_that_is_full_for_a_moment(self):
@@ -295,6 +307,467 @@ class Synchronizing(unittest.TestCase):
             flow.poll()
         self.assertIs(http.request, real)
         self.assertEqual(flow.poll(), (self.server.base, "user", "pass"))
+
+
+
+class LoginChanges(SyncCase):
+    """The user logs out, or in again, while a sync is under way."""
+
+    def setUp(self):
+        super().setUp()
+        self.other = self.another_server()
+        self.prepare()
+
+    def prepare(self):
+        """A library and a server with something to do for every part of a sync: subscriptions, actions, the history,
+        downloads elsewhere, queue and favorites."""
+        from omapod.models import FEED_SUBSCRIBED
+        from omapod.sync.service import shared_entry
+        from tests.fakeserver import DAV
+
+        now = int(time.time())
+        self.service()
+        first, second, _third = (self.db.get_episode(episode_id) for episode_id in self.numbered())
+        with self.db.tx() as conn:
+            self.db.insert_feed(conn, {"url": self.server.base + "/gone.xml", "title": "Gone",
+                                       "state": FEED_SUBSCRIBED, "added": now})
+        self.library.add_to_queue([first.id])
+        self.library.set_favorite([first.id])
+        self.db.update_episode(first.id, last_played=(now - 5000) * 1000)
+        self.library.sync_action(first, "play", 0, 100, 3723)
+        self.library.sync_action(first, "download")
+        web = self.server.httpd
+        web.sync.nextcloud_keeps_other_actions = True
+        web.sync.apply_subs([self.server.base + "/new.xml"], [self.server.base + "/gone.xml"])
+        web.sync.add_actions([self.action(2, stamp(now - 60), 50), self.action(3, stamp(now - 90), 3723),
+                              self.action(2, stamp(now - 50), action="download")])
+        web.dav_folders.add(DAV + ".omapod/")
+        unknown = {**shared_entry(second), "episode": self.server.base + "/unknown.mp3", "guid": "unknown"}
+        for name, etag in (("queue", '"1"'), ("favorites", '"2"')):
+            shared = {"version": 1, "modified": (now + 5) * 1000, "episodes": [shared_entry(second), unknown]}
+            web.dav[f"{DAV}.omapod/{name}.json"] = json.dumps(shared).encode(), etag
+        web.dav_version = 5
+        self.settings.update({"history_repair": 0, "sync_queue_favorites": True, "sync_mirror_downloads": True})
+        self.db.query("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.kept = copy.deepcopy(web.sync), dict(web.dav), set(web.dav_folders)
+
+    def open(self, folder):
+        """omaPOD on the files in this folder."""
+        from omapod.config import Credentials, Settings
+        from omapod.core.library import Library
+        from omapod.db import Database
+        from omapod.sync.service import SyncService
+
+        library = Library(Database(folder / "library.db"), Settings(folder / "settings.json"))
+        library.downloads, library.refresh_all = mock.Mock(), mock.Mock(return_value=[])
+        self.addCleanup(library.db.close)
+        service = SyncService(library, library.settings, Credentials(folder / "creds.json"))
+        self.addCleanup(service.close)
+        return service
+
+    def fresh(self):
+        folder = Path(tempfile.mkdtemp(dir=self.tmp))
+        shutil.copy(self.db.path, folder / "library.db")
+        shutil.copy(self.settings.path, folder / "settings.json")
+        shutil.copy(self.credentials.path, folder / "creds.json")
+        web = self.server.httpd
+        web.sync, web.dav, web.dav_folders = copy.deepcopy(self.kept[0]), dict(self.kept[1]), set(self.kept[2])
+        web.requests = []
+        return folder
+
+    def everything(self, app, service):
+        """All that the sync of this service could have changed or asked for, as the app sees it."""
+        tables = [row[0] for row in app.db.query("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        return {**{table: [tuple(row) for row in app.db.query(f"SELECT * FROM {table}")] for table in tables},
+                "settings": json.loads(app.settings.path.read_text()), "login": app.credentials.load(),
+                "requests": len(self.server.httpd.requests), "refreshed": service.library.refresh_all.call_count,
+                "downloads": service.library.downloads.enqueue.call_count}
+
+    def changes(self):
+        """The ways a login ends: (name, the login that follows, whether another process changes it)."""
+        again = self.login(self.server)
+        return [("logout", None, False), ("the same account again", again, False),
+                ("another account", self.login(self.other), False), ("in another process", again, True)]
+
+    def end_login(self, point, count):
+        """Runs a sync once for every way a login can end and for each of the `count` times that point() comes by, and
+        ends the login there. Nothing may change from then on, and nobody may be asked for anything."""
+        for name, login, elsewhere in self.changes():
+            for number in range(count):
+                with self.subTest(name, number=number):
+                    folder = self.fresh()
+                    service = self.open(folder)
+                    app, found = service, {}
+                    if elsewhere:  # another omaPOD on the same files, which hears nothing of what happens in this one
+                        app = self.open(folder)
+                        app.close()
+
+                    def passing(times=[0]):
+                        times[0] += 1
+                        if times[0] == number + 1:
+                            app.set_account(login)
+                            found.update(self.everything(app, service))
+
+                    with point(service, passing):
+                        self.assertFalse(service.run())
+                    self.assertEqual(self.everything(app, service), found)
+                    service.close()
+
+    def counted(self, point):
+        """How often point() comes by in a sync that nothing disturbs."""
+        times, service = [], self.open(self.fresh())
+        with point(service, lambda: times.append(1)):
+            self.assertTrue(service.run(), service.settings.get("sync_last_error"))
+        service.close()
+        return len(times)
+
+    def test_during_any_request(self):
+        """What the server answered was written all the same: play history, what counts as uploaded, the queue of the
+        next account emptied."""
+        from omapod.net import http
+
+        def answering(_service, passing):
+            real = http.request
+
+            def request(*args, **options):
+                response = real(*args, **options)
+                passing()
+                return response
+
+            return mock.patch.object(http, "request", request)
+
+        count = self.counted(answering)
+        self.assertGreater(count, 8)
+        self.end_login(answering, count)
+
+    def test_between_two_requests(self):
+        """The next one still went out, with the password of a login that was over."""
+        def told(service, passing):
+            real = service.status
+
+            def status(text):
+                real(text)
+                if "refresh" not in text:  # the podcasts that came are in the library by then: they are refreshed
+                    passing()
+
+            return mock.patch.object(service, "status", status)
+
+        count = self.counted(told) - 1  # the last one says that it is done
+        self.assertGreater(count, 5)
+        self.end_login(told, count)
+
+    def test_before_anything_is_written(self):
+        def writing(service, passing):
+            real = service._writing
+
+            def before(provider):
+                if not service.db.conn().in_transaction:  # within a block, a login change has to wait (see below)
+                    passing()
+                return real(provider)
+
+            return mock.patch.object(service, "_writing", before)
+
+        count = self.counted(writing)
+        self.assertGreater(count, 15)
+        self.end_login(writing, count)
+
+    def test_while_the_login_is_read(self):
+        """The old server would be asked, and the new login would get its answers."""
+        from omapod.sync.service import AccountChanged
+
+        service, done = self.open(self.fresh()), []
+        real = service.credentials.load
+
+        def load():
+            read = real()
+            if not done:
+                done.append(1)
+                service.set_account(self.login(self.other))
+            return read
+
+        with mock.patch.object(service.credentials, "load", load):
+            provider = service.provider()
+        self.assertEqual(provider.base, self.server.base)
+        with self.assertRaises(AccountChanged):
+            provider.get_episode_actions(0)
+        self.assertEqual(self.server.httpd.requests, [])
+
+    def test_what_is_put_in_line_while_the_user_logs_out(self):
+        """It stayed there, for the next account."""
+        service = self.open(self.fresh())
+        library = service.library
+        episode, real = library.db.get_episodes(("has_media",))[0], library.sync_enabled
+        for name, put in (("sub", lambda: library.sync_feed("https://example.org/feed", True)),
+                          ("action", lambda: library.sync_action(episode, "play", 0, 5, 10))):
+            with self.subTest(name):
+                service.set_account(self.login(self.server))
+                logout = threading.Thread(target=service.set_account, args=(None,))
+
+                def enabled():
+                    answer = real()
+                    if logout.ident is None:
+                        logout.start()
+                        logout.join(0.2)
+                    return answer
+
+                with mock.patch.object(library, "sync_enabled", enabled):
+                    put()
+                logout.join(5)
+                self.assertEqual(service.db.sync_pending(name), [])
+
+    def test_a_login_change_waits_for_what_is_being_written(self):
+        """And what was begun is written as a whole."""
+        service = self.open(self.fresh())
+        provider = service.provider()
+        logout = threading.Thread(target=service.set_account, args=(None,))
+        with service._writing(provider):
+            logout.start()
+            logout.join(0.2)
+            self.assertTrue(logout.is_alive())
+            service._keep(provider, sync_last_actions=5)
+        logout.join(5)
+        self.assertEqual(service.settings.get("sync_last_actions"), 0)
+
+    def test_the_password_of_the_login_before(self):
+        """It was written back when its server turned out to have https."""
+        from omapod.sync import service as module
+        from omapod.sync.providers import Nextcloud, SubscriptionChanges
+
+        service, new, done = self.open(self.fresh()), {**self.login(self.server), "password": "another"}, []
+
+        def answers(_provider, _since):
+            if not done:
+                done.append(1)
+                service.set_account(None)
+                service.set_account(new)
+            return SubscriptionChanges()
+
+        with mock.patch.object(module, "https_upgrade", lambda server: "https://127.0.0.1:1"), \
+                mock.patch.object(Nextcloud, "get_subscription_changes", answers):
+            self.assertFalse(service.run())
+        self.assertEqual(service.credentials.get("sync"), new)
+
+    def test_the_background_refresh_leaves_the_rest_to_the_app(self):
+        """Asked to make way, it synchronized to the end, next to the app that was starting."""
+        from omapod.net import http
+
+        service, real = self.open(self.fresh()), http.request
+
+        def request(*args, **options):
+            service.library.stopping = True
+            return real(*args, **options)
+
+        with mock.patch.object(http, "request", request):
+            self.assertFalse(service.run())
+        self.assertEqual(len(self.server.httpd.requests), 1)
+
+    def test_a_login_that_cannot_be_stored(self):
+        """omaPOD is logged out then. The new account with the bookmarks of the old one would miss what came before, and
+        it would get what waited for the old one."""
+        full = OSError("No space left on device"), sqlite3.OperationalError("database or disk is full")
+        for owner, name, error in (("credentials", "set", full[0]), ("db", "sync_clear", full[1])):
+            with self.subTest(name):
+                service = self.open(self.fresh())
+                service.settings.set("sync_last_actions", 5)
+                with mock.patch.object(getattr(service, owner), name, side_effect=error):
+                    with self.assertRaises(type(error)):
+                        service.set_account(self.login(self.other))
+                self.assertIsNone(service.provider())
+                self.assertEqual(service.settings.get("sync_last_actions"), 0)
+                service.set_account(self.login(self.other))
+                self.assertEqual(service.db.sync_pending("action"), [])
+
+    def test_a_login_from_before_the_background_refresh_synchronizes(self):
+        """It read the settings when it began, with the bookmarks of the old login. The new server is asked for
+        everything all the same."""
+        folder = self.fresh()
+        for name in ("sync_last_subscriptions", "sync_last_actions"):
+            self.open(folder).settings.set(name, 5)
+        refresh, app = self.open(folder), self.open(folder)
+        app.set_account(self.login(self.other))
+        self.assertTrue(refresh.run())
+        asked = [path for method, path in self.other.httpd.requests if method == "GET" and "since=" in path]
+        self.assertEqual([path.partition("since=")[2].partition("&")[0] for path in asked], ["0", "0"])
+
+    def test_a_failed_request_of_the_login_before(self):
+        """The first look at what other devices played waited five minutes because the old server was gone."""
+        from omapod.sync.providers import Nextcloud, SyncError
+
+        service = self.open(self.fresh())
+        service.settings.set("sync_last_actions", 5)
+
+        def gone(_provider, _since):
+            service.set_account(self.login(self.other))
+            raise SyncError("gone")
+
+        with mock.patch.object(Nextcloud, "get_episode_actions", gone):
+            self.assertFalse(service.pull())
+        service.settings.set("sync_last_actions", 5)
+        self.assertTrue(service.pull_due())
+
+
+class Meanwhile(SyncCase):
+    """What the user changes while the server is being asked, and what the window shows."""
+
+    def during(self, name, action):
+        """action() once, when the server has done what was asked and omaPOD has not heard yet."""
+        from omapod.sync.providers import Nextcloud
+
+        real, done = getattr(Nextcloud, name), []
+
+        def asked(provider, *args):
+            answer = real(provider, *args)
+            if not done and args[0] != "favorites.json" * (name == "put_shared" and self.wanted == "queue.json"):
+                done.append(1)
+                action()
+            return answer
+
+        return mock.patch.object(Nextcloud, name, asked)
+
+    def sharing(self):
+        service = self.service()
+        self.settings.set("sync_queue_favorites", True)
+        ids = self.numbered()
+        self.runs(service)
+        return service, ids
+
+    def favorites(self):
+        return sorted(e.id for e in self.db.get_episodes(("favorite",)))
+
+    def test_a_podcast_unsubscribed_during_the_upload(self):
+        """It came back with the next sync: the new entry had got the number of the one being uploaded, and was
+        deleted with it."""
+        service = self.service()
+        self.subscribe()
+        feed_id = self.db.get_feed_by_url(self.feed).id
+        self.wanted = ""
+        with self.during("upload_subscription_changes", lambda: self.library.unsubscribe([feed_id])):
+            self.runs(service)
+        self.assertEqual([entry["action"] for _id, entry in self.db.sync_pending("sub")], ["remove"])
+        self.runs(service)
+        self.assertFalse(self.server.sync.subscriptions[self.feed][0])
+        self.assertIsNone(self.db.get_feed_by_url(self.feed))
+
+    def test_the_queue_changed_during_the_upload(self):
+        """The next sync took the change back."""
+        service, ids = self.sharing()
+        self.library.add_to_queue([ids[0]])
+        self.wanted = "queue.json"
+        with self.during("put_shared", lambda: self.library.add_to_queue([ids[1]])):
+            self.runs(service)
+        for _sync in range(2):
+            self.runs(service)
+            self.assertEqual(self.db.queue_ids(), [ids[0], ids[1]])
+
+    def test_a_favorite_added_during_the_upload(self):
+        """The next sync took it back."""
+        service, ids = self.sharing()
+        self.library.set_favorite([ids[0]])
+        self.wanted = "favorites.json"
+        with self.during("put_shared", lambda: self.library.set_favorite([ids[1]])):
+            self.runs(service)
+        for _sync in range(2):
+            self.runs(service)
+            self.assertEqual(self.favorites(), sorted((ids[0], ids[1])))
+
+    def test_what_changed_is_told_once_it_can_be_read(self):
+        """The window reads the library when it hears of a change, on a connection of its own."""
+        from omapod.events import bus
+        from omapod.sync.service import shared_entry
+
+        service, ids = self.sharing()
+        self.library.set_favorite([ids[2]])
+        self.runs(service)
+        self.share(service, "queue.json", [shared_entry(self.db.get_episode(i)) for i in (ids[1], ids[0])])
+        self.share(service, "favorites.json", [shared_entry(self.db.get_episode(ids[1]))])
+        self.server.sync.apply_subs([], [self.server.base + "/gone.xml"])
+        with self.db.tx() as conn:
+            self.db.insert_feed(conn, {"url": self.server.base + "/gone.xml", "title": "Gone", "state": 1})
+        seen = {}
+
+        def look(*_args):
+            window = sqlite3.connect(self.db.path)
+            for name, query in (("queue", "SELECT episode_id FROM queue ORDER BY pos"),
+                                ("favorites", "SELECT id FROM episodes WHERE favorite = 1"),
+                                ("podcasts", "SELECT title FROM feeds")):
+                seen[name] = [row[0] for row in window.execute(query)]
+            window.close()
+
+        for topic in ("queue-changed", "episodes-changed", "feeds-changed"):
+            self.addCleanup(bus.unsubscribe, bus.subscribe(topic, look))
+        bus.emit("feeds-changed", None)
+        self.assertEqual((seen["queue"], seen["favorites"], len(seen["podcasts"])), ([], [ids[2]], 2))
+        self.settings.set("auto_download_queue", True)
+        queued, looked = [], threading.Event()
+
+        def download():
+            queued.extend(self.db.queue_ids())
+            looked.set()
+
+        with mock.patch.object(self.library, "auto_download", download):
+            self.runs(service)
+            self.assertTrue(looked.wait(5))
+        self.assertEqual((seen["queue"], seen["favorites"], len(seen["podcasts"])), ([ids[1], ids[0]], [ids[1]], 1))
+        self.assertEqual(queued, [ids[1], ids[0]])  # the thread that downloads what is in the queue, too
+
+    def test_events_wait_for_the_end_of_the_block(self):
+        from omapod.events import EventBus
+
+        bus, heard = EventBus(), []
+        bus.subscribe("topic", heard.append)
+        with self.assertRaises(KeyError), bus.deferred():
+            bus.emit("topic", 1)
+            with bus.deferred():
+                bus.emit("topic", 2)
+            self.assertEqual(heard, [])
+            raise KeyError
+        self.assertEqual(heard, [1, 2])
+        bus.emit("topic", 3)
+        self.assertEqual(heard, [1, 2, 3])
+
+    def share(self, service, name, episodes):
+        """Another computer writes the shared file."""
+        provider = service.provider()
+        _data, etag = provider.get_shared(name)
+        provider.put_shared(name, {"version": 1, "modified": 9999999999999, "episodes": episodes}, etag)
+
+    def test_changes_while_podcasts_are_refreshed_for_a_shared_queue(self):
+        """Another computer put an episode into the queue that is not known here yet. What was put in here until its
+        podcast was refreshed got lost."""
+        service, ids = self.sharing()
+        unknown = {"podcast": self.feed, "episode": self.server.base + "/new.mp3", "guid": "new", "title": "New"}
+        for name in ("queue.json", "favorites.json"):
+            self.share(service, name, [unknown])
+        real, added = self.library.refresh_all, []
+
+        def refresh(**options):
+            episode_id = ids[len(added)]
+            added.append(episode_id)
+            (self.library.add_to_queue if len(added) == 1 else self.library.set_favorite)([episode_id])
+            return real(**options)
+
+        with mock.patch.object(self.library, "refresh_all", refresh):
+            self.runs(service)
+        self.assertEqual(len(added), 2)
+        self.assertEqual((self.db.queue_ids(), self.favorites()), ([added[0]], [added[1]]))
+
+    def test_episodes_of_a_folder_stay_in_the_queue(self):
+        """They cannot be shared, and a queue from another computer took them out."""
+        from omapod.sync.service import shared_entry
+
+        service, ids = self.sharing()
+        folder = Path(self.tmp) / "music"
+        folder.mkdir()
+        for name in ("one.mp3", "two.mp3"):
+            shutil.copy(FIX / "tone.mp3", folder / name)
+        self.library.add_local_folder(str(folder))
+        one, two = (e.id for e in self.db.get_episodes(("downloaded",), sort="title_asc"))
+        first, second, third = ids
+        self.library.replace_queue([one, first, two, second])
+        self.runs(service)
+        self.share(service, "queue.json", [shared_entry(self.db.get_episode(i)) for i in (third, first)])
+        self.runs(service)
+        self.assertEqual(self.db.queue_ids(), [one, third, first, two])
 
 
 if __name__ == "__main__":

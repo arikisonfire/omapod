@@ -22,9 +22,11 @@ omaPOD adds:
 import hashlib
 import json
 import socket
+import sqlite3
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from ..config import SHARED_SYNC_RESET
@@ -50,7 +52,8 @@ DAY = 86400
 
 
 class AccountChanged(Exception):
-    """The user logged out, or in to another account, while a sync was under way."""
+    """The login a sync began with is over: the user logged out, or in again, or the app took over from the background
+    refresh. Whatever the sync has not written by then, it does not write any more."""
 
 
 def provider_from_credentials(creds):
@@ -261,8 +264,7 @@ class SyncService:
         self.settings = settings
         self.credentials = credentials
         self._lock = threading.Lock()  # held while talking to the server, so that one thing happens at a time
-        self._account_lock = threading.RLock()  # held while the account changes, and while its bookmarks are written
-        self._running_for = None  # the account run() is busy with
+        self._running_for = None  # the login (its generation) run() is busy with
         self._begun = 0.0  # when the last run() began
         self.running = False
         self._last_pull = 0.0
@@ -275,36 +277,58 @@ class SyncService:
 
     def account(self):
         """The account the settings name right now, () when there is none."""
-        sync = self.credentials.get("sync") if self.settings.get("sync_provider") else {}
-        return tuple(str(sync.get(part) or "") for part in ("provider", "server", "username", "device_id")) if sync else ()
+        sync = self.credentials.get("sync") if self.settings.get("sync_provider") else None
+        return tuple(str(sync.get(part) or "") for part in ("provider", "server", "username", "device_id")
+                     ) if sync else ()
 
     def set_account(self, sync):
         """Logs in with these credentials (credentials.json, section sync), or out (None). Whatever was remembered of
-        the account before goes: the first sync with the new one starts from the beginning."""
-        with self._account_lock:
-            self.credentials.set("sync", sync)
-            self._pull_failed = 0.0
-            self.settings.update({"sync_provider": (sync or {}).get("provider", ""), **ACCOUNT_RESET})
+        the account before goes: the first sync with the new one starts from the beginning. A sync that is under way
+        for the login before, here or in the background refresh, writes nothing from now on (_writing)."""
+        with self.db.tx():
+            self.settings.update({"sync_provider": "", **ACCOUNT_RESET})
+            self.credentials.set("sync", None)
             self.db.sync_clear()
+            self._last_pull = self._pull_failed = 0.0
+        # Only now that all of it is written. If something cannot be (a full disk), omaPOD stays logged out, and never
+        # has one account with what waits for another, or with its bookmarks.
+        if sync:
+            with self.db.tx():
+                self.credentials.set("sync", sync)
+                self.settings.set("sync_provider", sync["provider"])
 
     def provider(self):
-        with self._account_lock:
-            provider = provider_from_credentials(self.credentials.load()) if self.settings.get("sync_provider") else None
-            if provider is not None:
-                provider.account = self.account()
+        """The server of the present login, None without one. It asks _check before and after every request."""
+        generation = self.db.sync_generation()  # first: if the login changes meanwhile, this one is over at once
+        provider = provider_from_credentials(self.credentials.load()) if self.settings.get("sync_provider") else None
+        return self._bind(provider, generation) if provider is not None else None
+
+    def _bind(self, provider, generation):
+        provider.generation, provider.account = generation, self.account()
+        provider.check = lambda: self._check(provider)
         return provider
 
     def _check(self, provider):
-        """AccountChanged when the settings name another account by now: what this one's server says no longer counts,
-        and nothing more goes to it."""
-        if self.account() != provider.account:
+        """AccountChanged once the login of this provider is over: what its server says no longer counts, and nothing
+        more goes to it. The generation tells one login from the next, also of the same account; it is in the
+        library, so the background refresh sees it as well."""
+        if (self.library.stopping or self.db.sync_generation() != provider.generation
+                or self.account() != provider.account):
             raise AccountChanged
 
-    def _keep(self, provider, **values):
-        """Settings that belong to the account of this sync. Written for another one, that one's first sync would not
-        start from the beginning, and what is subscribed here would never reach it."""
-        with self._account_lock:
+    @contextmanager
+    def _writing(self, provider):
+        """Everything a sync changes here, it changes in such a block. The block holds the library's write lock, as
+        set_account() does (it is SQLite's, so it holds between processes too): a login ends before the block or after
+        it, and once it is over, the block is not entered (AccountChanged)."""
+        with bus.deferred(), self.db.tx() as conn:
             self._check(provider)
+            yield conn
+
+    def _keep(self, provider, **values):
+        """Settings that belong to the login of this sync. Written for another one, that one's first sync would not
+        start from the beginning, and what is subscribed here would never reach it."""
+        with self._writing(provider):
             for key, value in values.items():
                 self.settings.set(key, value)
 
@@ -320,7 +344,6 @@ class SyncService:
         ends TLS that is often http://, though the user had typed https://. A server that really has no https
         fails this try and stays as it is, with the warning in the sync settings."""
         sync = self.credentials.get("sync")
-        self._check(provider)
         server = str(sync.get("server") or "")
         candidate = https_upgrade(server)
         if not candidate or self._https_tried == server:
@@ -329,29 +352,28 @@ class SyncService:
         upgraded = provider_from_credentials({"sync": {**sync, "server": candidate}})
         if upgraded is None:
             return provider
+        self._bind(upgraded, provider.generation)
         upgraded.timeout = 10
         try:
             upgraded.get_subscription_changes(int(time.time()))
         except EXPECTED_ERRORS:
             return provider
-        with self._account_lock:
-            self._check(provider)
+        with self._writing(provider):
             self.credentials.set("sync", {**sync, "server": candidate})
-            self._running_for = upgraded.account = self.account()
         upgraded.timeout = provider.timeout
-        return upgraded
+        return self._bind(upgraded, provider.generation)
 
     def run(self, full=False):
         """Synchronize now. Runs in the calling worker thread. Returns True on success, False also when a sync of the
-        same account is under way already. A light one (pull, push) is waited for."""
+        same login is under way already. A light one (pull, push) is waited for."""
         asked = time.monotonic()
-        if not full and self._running_for and self._running_for == self.account():
+        if not full and self._running_for == self.db.sync_generation():
             return False
         with self._lock:
             provider = self.provider()
             if provider is None or (not full and self._begun > asked):  # another one ran while this one waited
                 return False
-            self._running_for, self._begun = provider.account, time.monotonic()
+            self._running_for, self._begun = provider.generation, time.monotonic()
             self.running = True
             try:
                 return self._run(provider, full)
@@ -375,8 +397,9 @@ class SyncService:
                 self._sync_queue(provider)
                 self._sync_favorites(provider)
             provider.logout()
-            self._last_pull, self._pull_failed = time.monotonic(), 0.0
-            self._keep(provider, sync_last_success=True, sync_last_error="")
+            with self._writing(provider):
+                self._last_pull, self._pull_failed = time.monotonic(), 0.0
+                self._keep(provider, sync_last_success=True, sync_last_error="")
             self.running = False
             self.status(_("Synchronization successful"))
             return True
@@ -394,7 +417,7 @@ class SyncService:
                 self._keep(provider, sync_last_success=False, sync_last_error=message)
             except AccountChanged:
                 return False
-            except OSError:  # a full disk may be the very reason
+            except (OSError, sqlite3.Error):  # a full disk may be the very reason
                 pass
             if self.settings.get("notify_sync_errors"):
                 bus.emit("sync-error", message, isinstance(error, SyncAuthError))
@@ -419,6 +442,7 @@ class SyncService:
         gives up quickly, so playback that waits for it starts anyway. Returns True when the server answered."""
         if not self._lock.acquire(timeout=0.5):
             return False  # a full sync is running and does this as well
+        provider = None
         try:
             provider = self.provider()
             last = int(self.settings.get("sync_last_actions") or 0)
@@ -426,15 +450,17 @@ class SyncService:
                 return False  # the first sync uploads too; it runs as a full sync
             provider.timeout = timeout
             changes = self._pull(provider, last, follow)
-            self._keep(provider, sync_last_actions=changes.timestamp or last)
-            self._last_pull, self._pull_failed = time.monotonic(), 0.0
+            with self._writing(provider):
+                self._last_pull, self._pull_failed = time.monotonic(), 0.0
+                self._keep(provider, sync_last_actions=changes.timestamp or last)
             return True
         except AccountChanged:
             return False
         except Exception as error:
             if not isinstance(error, EXPECTED_ERRORS):
                 traceback.print_exc()
-            self._pull_failed = time.monotonic()
+            if provider is not None and provider.generation == self.db.sync_generation():
+                self._pull_failed = time.monotonic()  # another login does not wait for this server
             return False
         finally:
             self._lock.release()
@@ -449,63 +475,64 @@ class SyncService:
     def _sync_subscriptions(self, provider):
         last = int(self.settings.get("sync_last_subscriptions") or 0)
         self.status(_("Synchronizing subscriptions…"))
-        local = self._local_subscription_urls()
-        local_set = set(local)
         changes = provider.get_subscription_changes(last)
-        self._check(provider)
         new_timestamp = changes.timestamp
-        pending = self.db.sync_pending("sub")
-        # What waits in the queue is checked like everything that goes to the server (util.sync_address).
-        queued_added = [u for u in (sync_feed_address(p.get("url")) for _id, p in pending if p.get("action") == "add")
-                        if u]
-        queued_removed = [u for u in (sync_feed_address(p.get("url")) for _id, p in pending
-                                      if p.get("action") == "remove") if u]
-        # Another app may name a podcast with its login in the address (AntennaPod keeps an address as it was
-        # typed). Here the login becomes the podcast's own and the address goes without it, and both forms are
-        # the same podcast. omaPOD itself never sends the form with the login, not even back to this server.
-        # Only plain web addresses are taken at all: no folder (local:…) is added or removed by a server.
-        server_added, server_removed = set(), {sync_feed_address(named) for named in changes.removed} - {""}
-        new_feeds = []
-        for named in changes.added[:MAX_NEW_SUBSCRIPTIONS]:
-            address, user, secret = split_login(named)
-            url = sync_feed_address(address)
-            if not url:
-                continue
-            server_added.add(url)
-            if url in local_set or url in queued_removed:
-                continue
-            if named != url and url in server_removed:
-                continue  # unsubscribed under its plain address, by this computer or another omaPOD
-            existing = self.db.get_feed_by_url(url)
-            if existing is not None:
-                if existing.state == FEED_PREVIEW:  # an archived one stays archived: that is local
-                    self.db.update_feed(existing.id, state=FEED_SUBSCRIBED, keep_updated=1)
-                    new_feeds.append(existing.id)
-                continue
-            with self.db.tx() as conn:
-                feed_id = self.db.insert_feed(conn, {"url": url, "username": user, "password": secret,
-                                                     "title": _("Unknown podcast"), "state": FEED_SUBSCRIBED,
-                                                     "added": now_s()})
-            new_feeds.append(feed_id)
-            local_set.add(url)
-        removed_ids = []
-        for url in sorted(server_removed):
-            if url in queued_added:
-                continue
-            feed = self.db.get_feed_by_url(url)
-            if feed is not None and feed.state == FEED_SUBSCRIBED:
-                removed_ids.append(feed.id)
-        if removed_ids:
-            # The server already knows, so no 'remove' goes back into the sync queue.
-            self.library.unsubscribe(removed_ids, sync=False)
+        new_feeds, removed_ids = [], []
+        with self._writing(provider) as conn:
+            # Read once the server has answered, so that what was subscribed or removed here meanwhile counts.
+            local = self._local_subscription_urls()
+            local_set = set(local)
+            pending = self.db.sync_pending("sub")
+            # What waits in the queue is checked like everything that goes to the server (util.sync_address).
+            queued_added = [u for u in (sync_feed_address(p.get("url")) for _id, p in pending
+                                        if p.get("action") == "add") if u]
+            queued_removed = [u for u in (sync_feed_address(p.get("url")) for _id, p in pending
+                                          if p.get("action") == "remove") if u]
+            # Another app may name a podcast with its login in the address (AntennaPod keeps an address as it was
+            # typed). Here the login becomes the podcast's own and the address goes without it, and both forms are
+            # the same podcast. omaPOD itself never sends the form with the login, not even back to this server.
+            # Only plain web addresses are taken at all: no folder (local:…) is added or removed by a server.
+            server_added, server_removed = set(), {sync_feed_address(named) for named in changes.removed} - {""}
+            for named in changes.added[:MAX_NEW_SUBSCRIPTIONS]:
+                address, user, secret = split_login(named)
+                url = sync_feed_address(address)
+                if not url:
+                    continue
+                server_added.add(url)
+                if url in local_set or url in queued_removed:
+                    continue
+                if named != url and url in server_removed:
+                    continue  # unsubscribed under its plain address, by this computer or another omaPOD
+                existing = self.db.get_feed_by_url(url)
+                if existing is not None:
+                    if existing.state == FEED_PREVIEW:  # an archived one stays archived: that is local
+                        self.db.update_feed(existing.id, conn=conn, state=FEED_SUBSCRIBED, keep_updated=1)
+                        new_feeds.append(existing.id)
+                    continue
+                new_feeds.append(self.db.insert_feed(conn, {"url": url, "username": user, "password": secret,
+                                                            "title": _("Unknown podcast"), "state": FEED_SUBSCRIBED,
+                                                            "added": now_s()}))
+                local_set.add(url)
+            for url in sorted(server_removed):
+                if url in queued_added:
+                    continue
+                feed = self.db.get_feed_by_url(url)
+                if feed is not None and feed.state == FEED_SUBSCRIBED:
+                    removed_ids.append(feed.id)
+        for feed_id in removed_ids:
+            # One by one, as this deletes files too: after a logout, the others stay. The server already knows, so no
+            # 'remove' goes back into the sync queue.
+            with self._writing(provider):
+                self.library.unsubscribe([feed_id], sync=False)
         if last == 0:
             queued_added = list(dict.fromkeys(queued_added + local))
         queued_added = [u for u in queued_added if u not in server_added]
         queued_removed = [u for u in queued_removed if u not in server_removed]
         if queued_added or queued_removed:
             new_timestamp = provider.upload_subscription_changes(queued_added, queued_removed) or new_timestamp
-        self.db.sync_remove([row_id for row_id, _p in pending])
-        self._keep(provider, sync_last_subscriptions=new_timestamp)
+        with self._writing(provider):
+            self.db.sync_remove([row_id for row_id, _p in pending])
+            self._keep(provider, sync_last_subscriptions=new_timestamp)
         if new_feeds or removed_ids:
             bus.emit("feeds-changed", None)
         return new_feeds
@@ -526,21 +553,17 @@ class SyncService:
             return everything
 
         if int(self.settings.get("history_repair") or 0) < HISTORY_REPAIR:
-            self._repair_history(all_actions())
-            self._keep(provider, history_repair=HISTORY_REPAIR)
+            self._repair_history(provider, all_actions())
         # The first time, everything the server knows: what other devices have downloaded right now.
         initial = not self.settings.get("remote_downloads_ready")
-        known = all_actions() if initial else changes.actions
-        self._check(provider)
-        newly = self._track_downloads(known, getattr(provider, "device_id", ""))
-        self._keep(provider, remote_downloads_ready=True)
+        newly = self._track_downloads(provider, all_actions() if initial else changes.actions)
         if self.settings.get("sync_mirror_downloads"):
             if not self.settings.get("mirror_downloads_ready"):
                 # Just switched on: what is downloaded elsewhere right now, not only what is new.
-                self._download_here(self.db.remote_downloads())
+                self._download_here(provider, self.db.remote_downloads())
                 self._keep(provider, mirror_downloads_ready=True)
             elif not initial:
-                self._download_here(newly)
+                self._download_here(provider, newly)
         self.status(_("Uploading episode changes…"))
         played = []
         if last == 0:
@@ -563,7 +586,6 @@ class SyncService:
     def _upload_actions(self, provider, extra=()):
         """Upload the actions waiting here (plus extra ones). Returns the server's time, or None when there was
         nothing to upload."""
-        self._check(provider)
         pending = self.db.sync_pending("action")
         # Play actions that another device's newer one has overtaken meanwhile would only set it back: the server
         # keeps the last one uploaded, not the newest.
@@ -576,12 +598,13 @@ class SyncService:
         timestamp = None
         if queued:
             timestamp = provider.upload_episode_actions(queued)
+        with self._writing(provider):
             # Asked for again on later syncs (they look back a while); they are this computer's own.
             self.db.mark_sync_seen([(key, epoch(a.get("timestamp"))) for a in queued for key in seen_keys(a)
                                     if str(a.get("action", "")).lower() == "play"]
                                    + [(f"download:{a.get('episode')}", epoch(a.get("timestamp"))) for a in queued
                                       if str(a.get("action", "")).lower() in ("download", "delete")])
-        self.db.sync_remove([row_id for row_id, _p in pending])
+            self.db.sync_remove([row_id for row_id, _p in pending])
         return timestamp
 
     def push(self, timeout=30):
@@ -614,14 +637,12 @@ class SyncService:
         late when it waits for Wi-Fi."""
         since = max(0, last - provider.actions_overlap) if last else 0
         changes = provider.get_episode_actions(since)
-        self._check(provider)
         # Before anything is applied. A time from the future (see sane) would mean that nothing is followed any more.
         activity = self.db.scalar("SELECT MAX(last_played) FROM episodes WHERE last_played <= ?",
                                   ((now_s() + DAY) * 1000,), 0)
-        queued = [payload for _id, payload in self.db.sync_pending("action")]
-        applied = self._apply_remote(changes.actions, queued)
+        applied = self._apply_remote(provider, changes.actions)
         if follow:
-            self._follow(applied, activity)
+            self._follow(provider, applied, activity)
         return changes
 
     def _plays_by_episode(self, remote):
@@ -635,20 +656,19 @@ class SyncService:
         player = self.library.player
         return player is not None and player.plays_here()
 
-    def _apply_remote(self, remote, local_queued):
+    def _apply_remote(self, provider, remote):
         """AntennaPod's processEpisodeActions, plus the history and the time last heard. Actions applied before
         and ones older than listening here are left out. Returns what was applied:
         (episode id, action time, position in ms, kind 'heard', 'finished' or 'marked') per episode."""
-        actions = newest_actions(remote, local_queued)
-        if not actions:
-            return []
         smart = int(self.settings.get("smart_mark_played_secs") or 0) * 1000
         plays = self._plays_by_episode(remote)
         current = self.library.current_episode_id()
         playing = self._plays_here()
-        seen = self.db.sync_seen(k for action in actions for key in seen_keys(action) for k in (key, "ahead:" + key))
         changed, dequeue, applied, marks = set(), [], [], []
-        with self.db.tx() as conn:
+        with self._writing(provider) as conn:
+            actions = newest_actions(remote, [payload for _id, payload in self.db.sync_pending("action")])
+            seen = self.db.sync_seen(k for action in actions for key in seen_keys(action)
+                                     for k in (key, "ahead:" + key))
             for action in actions:
                 when, keys = epoch(action.get("timestamp")), seen_keys(action)
                 if when and not sane(when):
@@ -707,7 +727,7 @@ class SyncService:
                 bus.emit("remote-playback", episode_id, position, kind)
         return applied
 
-    def _follow(self, applied, activity):
+    def _follow(self, provider, applied, activity):
         """The episode another device played last, if that was after anything was heard here and it is not
         finished: the player gets it ready at that position (a running playback here is never interrupted)."""
         if not self.settings.get("sync_follow_playback"):
@@ -718,18 +738,19 @@ class SyncService:
         episode_id = max(unfinished, key=lambda a: a[1])[0]
         if episode_id == self.library.current_episode_id():
             return  # already loaded; 'remote-playback' moved it
-        if self.library.player is None:
-            # Without a window (the background refresh): omaPOD starts with it.
-            self.db.set_meta("current_episode", episode_id)
-        else:
-            bus.emit("remote-follow", episode_id)
+        with self._writing(provider):
+            if self.library.player is None:
+                # Without a window (the background refresh): omaPOD starts with it.
+                self.db.set_meta("current_episode", episode_id)
+            else:
+                bus.emit("remote-follow", episode_id)
 
-    def _repair_history(self, remote):
+    def _repair_history(self, provider, remote):
         """Once: the history follows when episodes were last heard. omaPOD 0.1 put episodes finished elsewhere
         into the history at the time of the sync, could not read the times Nextcloud sends, and left out
         everything not heard to the end."""
         changed = set()
-        with self.db.tx() as conn:
+        with self._writing(provider) as conn:
             for (podcast, url), actions in self._plays_by_episode(remote).items():
                 guid = next((a.get("guid") for a in actions if a.get("guid")), None)
                 episode = self.db.find_episode_for_sync(guid, url, podcast)
@@ -758,14 +779,16 @@ class SyncService:
             conn.execute("UPDATE episodes SET completed_at = last_played / 1000 WHERE completed_at = 0 "
                          "AND last_played > 0")
             changed.update(row[0] for row in rows)
+            self._keep(provider, history_repair=HISTORY_REPAIR)
         if changed:
             bus.emit("episodes-changed", changed)
 
     # -- downloads made on other devices ---------------------------------------
 
-    def _track_downloads(self, remote, own_device=""):
+    def _track_downloads(self, provider, remote):
         """Remember what other devices downloaded or deleted again (their newest action per episode) for the list
         on the Downloads page. Returns (media address, guid) of what turned up as downloaded elsewhere."""
+        own_device = getattr(provider, "device_id", "")
         latest = {}
         for action in remote:
             kind = str(action.get("action", "")).lower()
@@ -778,26 +801,27 @@ class SyncService:
             current = latest.get(action["episode"])
             if current is None or when >= current[0]:
                 latest[action["episode"]] = (when, kind, action)
-        if not latest:
-            return []
-        # GPodder Sync up to 3.18 throws download reports away; now they arrive.
-        self.settings.set("remote_downloads_seen", True)
-        known = {episode: (state, sane(when)) for episode, (state, when) in
-                 self.db.remote_download_states(latest).items()}
         rows, newly = [], []
-        for episode, (when, kind, action) in latest.items():
-            downloaded, since = known.get(episode, (None, -1))
-            if when < since or (when == since and downloaded == (kind == "download")):
-                continue  # known already (sync asks a while back)
-            rows.append((episode, action.get("guid"), kind == "download", when))
-            if kind == "download":
-                newly.append((episode, action.get("guid")))
-        if rows:
+        with self._writing(provider):
+            known = {episode: (state, sane(when)) for episode, (state, when) in
+                     self.db.remote_download_states(latest).items()}
+            for episode, (when, kind, action) in latest.items():
+                downloaded, since = known.get(episode, (None, -1))
+                if when < since or (when == since and downloaded == (kind == "download")):
+                    continue  # known already (sync asks a while back)
+                rows.append((episode, action.get("guid"), kind == "download", when))
+                if kind == "download":
+                    newly.append((episode, action.get("guid")))
             self.db.set_remote_downloads(rows)
+            if latest:
+                # GPodder Sync up to 3.18 throws download reports away; now they arrive.
+                self._keep(provider, remote_downloads_seen=True)
+            self._keep(provider, remote_downloads_ready=True)
+        if rows:
             bus.emit("downloads-changed")
         return newly
 
-    def _download_here(self, entries):
+    def _download_here(self, provider, entries):
         """Download what another device downloaded, unless it is played (the setting is on)."""
         ids = []
         for episode_url, guid in entries:
@@ -806,7 +830,8 @@ class SyncService:
                     or episode.feed_state != FEED_SUBSCRIBED):
                 continue
             ids.append(episode.id)
-        count = self.library.download(ids, manual=False) if ids else 0
+        with self._writing(provider):
+            count = self.library.download(ids, manual=False) if ids else 0
         if count:
             bus.emit("message", ngettext("Downloading {n} episode from your other devices",
                                          "Downloading {n} episodes from your other devices", count).format(n=count),
@@ -818,11 +843,24 @@ class SyncService:
         return shared_entries(self.db.get_queue())
 
     def _on_queue_changed(self):
-        if not self.settings.get("sync_queue_favorites") or not self.settings.get("sync_provider"):
+        if not self.settings.get("sync_queue_favorites"):
             return
-        if shared_hash(self._queue_entries()) != self.settings.get("queue_sync_local"):
+        with self.db.tx():  # not while the login changes (set_account)
+            if not self.settings.get("sync_provider") or (
+                    shared_hash(self._queue_entries()) == self.settings.get("queue_sync_local")):
+                return
             self.settings.set("queue_sync_changed", now_ms())
-            bus.emit("sync-requested")
+        bus.emit("sync-requested")
+
+    def _with_own(self, ids):
+        """The queue another computer shared, with the episodes that cannot be shared (those of a folder on this
+        computer) where they were here: after the one they followed."""
+        ids, queue = list(ids), self.db.get_queue()
+        for place, episode in enumerate(queue):
+            if shared_entry(episode) is None and episode.id not in ids:
+                before = queue[place - 1].id if place else None
+                ids.insert(ids.index(before) + 1 if before in ids else min(place, len(ids)), episode.id)
+        return ids
 
     def _resolve(self, items, refresh=False):
         """Local episode ids for shared entries. With refresh, podcasts with episodes missing here are
@@ -849,7 +887,6 @@ class SyncService:
     def _sync_queue(self, provider):
         """The queue has an order, so the newer change wins as a whole. Joining keeps both queues."""
         remote, etag = provider.get_shared("queue.json")
-        self._check(provider)
         local = self._queue_entries()
         shared, as_sent = received_entries(remote)
         modified, incoming = now_ms(), False
@@ -866,15 +903,25 @@ class SyncService:
                 result, modified = local, local_time or modified
             else:
                 result, incoming = shared, remote_changed
-        if shared_hash(result) != shared_hash(local):
+        here = shared_hash(local)
+        if shared_hash(result) != here:
             ids = self._resolve(result, refresh=incoming)
-            if ids != self.db.queue_ids():
-                self.library.replace_queue(ids)
+            with self._writing(provider):
+                if shared_hash(self._queue_entries()) != here:
+                    return  # changed here meanwhile (podcasts may have been refreshed): the next run settles it
+                ids = self._with_own(ids)
+                replaced = ids != self.db.queue_ids()
+                if replaced:
+                    self.library.replace_queue(ids)
+                here = shared_hash(self._queue_entries())
+            if replaced:
+                self.library.download_queued()
         if shared is None or not as_sent or shared_hash(result) != shared_hash(shared):
             data = {"version": 1, "modified": modified, "device": default_device_id(), "episodes": result}
             if provider.put_shared("queue.json", data, etag) is None:
                 return  # another computer wrote in between; the next run settles it
-        self._keep(provider, queue_sync_base=shared_hash(result), queue_sync_local=shared_hash(self._queue_entries()))
+        # Not the queue as it is by now: what was changed here during the upload has not been shared yet.
+        self._keep(provider, queue_sync_base=shared_hash(result), queue_sync_local=here)
 
     def _sync_favorites(self, provider):
         """Favorites are a set: what either side added or removed since the last sync wins, nothing is lost."""
@@ -890,7 +937,6 @@ class SyncService:
                     if isinstance(key, (list, tuple)) and len(key) == 2} if isinstance(keys, list) else set()
 
         remote, etag = provider.get_shared("favorites.json")
-        self._check(provider)
         local_items = {shared_key(entry): entry for entry in favorites().values()}
         shared, as_sent = received_entries(remote)
         shared_items = {shared_key(i): i for i in shared} if shared is not None else None
@@ -901,15 +947,18 @@ class SyncService:
         items = {**local_items, **(shared_items or {})}
         result_items = [items[k] if k in items else {"podcast": k[0], "episode": k[1]} for k in sorted(result)]
         wanted = set(self._resolve(result_items, refresh=bool(current - before)))
-        have = set(favorites())  # only what can be shared: another favorite is not one the others took back
-        if wanted - have:
-            self.library.set_favorite(sorted(wanted - have), True, sync=False)
-        if have - wanted:
-            self.library.set_favorite(sorted(have - wanted), False, sync=False)
+        with self._writing(provider):
+            mine = favorites()  # only what can be shared: another favorite is not one the others took back
+            if {shared_key(entry) for entry in mine.values()} != set(local_items):
+                return  # changed here meanwhile (podcasts may have been refreshed): the next run settles it
+            if wanted - set(mine):
+                self.library.set_favorite(sorted(wanted - set(mine)), True, sync=False)
+            if set(mine) - wanted:
+                self.library.set_favorite(sorted(set(mine) - wanted), False, sync=False)
+            here = sorted(list(shared_key(entry)) for entry in favorites().values())
         if shared_items is None or not as_sent or result != set(shared_items):
             data = {"version": 1, "modified": now_ms(), "device": default_device_id(), "episodes": result_items}
             if provider.put_shared("favorites.json", data, etag) is None:
                 return
-        now_local = [list(shared_key(entry)) for entry in favorites().values()]
-        self._keep(provider, favorites_sync_base=[list(k) for k in sorted(result)],
-                   favorites_sync_local=sorted(now_local))
+        # As with the queue: not the favorites as they are by now.
+        self._keep(provider, favorites_sync_base=[list(k) for k in sorted(result)], favorites_sync_local=here)

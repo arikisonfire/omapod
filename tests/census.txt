@@ -143,7 +143,7 @@ request  net/search.py                resolve_feed_url                          
 request  net/search.py                top_podcasts                                  http.get_json
 request  player/ipc.py                ControlServer._cover                          self.images.request
 request  player/mpris.py              Mpris._metadata                               self.images.request
-request  sync/providers.py            GpodderNet._request                           http.request
+request  sync/providers.py            GpodderNet._request                           self._ask
 request  sync/providers.py            GpodderNet.configure_device                   self._request
 request  sync/providers.py            GpodderNet.devices                            self._request
 request  sync/providers.py            GpodderNet.get_episode_actions                self._request
@@ -151,9 +151,9 @@ request  sync/providers.py            GpodderNet.get_subscription_changes       
 request  sync/providers.py            GpodderNet.login                              self._request
 request  sync/providers.py            GpodderNet.upload_episode_actions             self._request
 request  sync/providers.py            GpodderNet.upload_subscription_changes        self._request
-request  sync/providers.py            Nextcloud._dav_request                        http.request
+request  sync/providers.py            Nextcloud._dav_request                        self._ask
 request  sync/providers.py            Nextcloud._file_url                           self._dav_request
-request  sync/providers.py            Nextcloud._request                            http.request
+request  sync/providers.py            Nextcloud._request                            self._ask
 request  sync/providers.py            Nextcloud.get_episode_actions                 self._request
 request  sync/providers.py            Nextcloud.get_shared                          self._dav_request
 request  sync/providers.py            Nextcloud.get_subscription_changes            self._request
@@ -163,6 +163,7 @@ request  sync/providers.py            Nextcloud.upload_episode_actions          
 request  sync/providers.py            Nextcloud.upload_subscription_changes         self._request
 request  sync/providers.py            NextcloudLoginFlow._start                     http.request
 request  sync/providers.py            NextcloudLoginFlow.poll                       http.request
+request  sync/providers.py            SyncServer._ask                               http.request
 request  ui/app.py                    OmaPodApp.preview_url.work                    resolve_feed_url
 request  ui/pages/add.py              AddPage._load_discover.work                   search.top_podcasts
 request  ui/pages/add.py              AddPage._search.work                          search.search
@@ -190,13 +191,11 @@ secret   net/search.py                _podcastindex                             
 secret   player/controller.py         PlayerController._source                      .login
 secret   player/controller.py         PlayerController._source                      login
 secret   sync/providers.py            GpodderNet.__init__                           password
-secret   sync/providers.py            GpodderNet._request                           ._auth
 secret   sync/providers.py            Nextcloud.__init__                            password
-secret   sync/providers.py            Nextcloud._dav_request                        ._auth
-secret   sync/providers.py            Nextcloud._request                            ._auth
 secret   sync/providers.py            NextcloudLoginFlow._start                     login
 secret   sync/providers.py            NextcloudLoginFlow.poll                       login
 secret   sync/providers.py            NextcloudLoginFlow.poll                       password
+secret   sync/providers.py            SyncServer._ask                               ._auth
 secret   sync/service.py              SyncService.__init__                          credentials
 secret   sync/service.py              SyncService._prefer_https                     .credentials
 secret   sync/service.py              SyncService._run                              .login

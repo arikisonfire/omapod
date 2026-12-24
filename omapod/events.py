@@ -19,12 +19,14 @@ Topics in use:
 import threading
 import traceback
 from collections import defaultdict
+from contextlib import contextmanager
 
 
 class EventBus:
     def __init__(self):
         self._subscribers = defaultdict(list)
         self._lock = threading.Lock()
+        self._deferred = threading.local()
         self._glib = None
 
     def attach_main_loop(self):
@@ -43,8 +45,25 @@ class EventBus:
             if callback in self._subscribers.get(topic, []):
                 self._subscribers[topic].remove(callback)
 
+    @contextmanager
+    def deferred(self):
+        """What this thread emits in here goes out at the end. Meant to go around a transaction: whoever hears of a
+        change reads the library, and would still find what was there before."""
+        if getattr(self._deferred, "events", None) is not None:
+            yield  # inside of another one
+            return
+        self._deferred.events = []
+        try:
+            yield
+        finally:
+            events, self._deferred.events = self._deferred.events, None
+            for topic, args in events:
+                self.emit(topic, *args)
+
     def emit(self, topic, *args):
-        if self._glib is not None and threading.current_thread() is not threading.main_thread():
+        if getattr(self._deferred, "events", None) is not None:
+            self._deferred.events.append((topic, args))
+        elif self._glib is not None and threading.current_thread() is not threading.main_thread():
             self._glib.idle_add(self._dispatch, topic, args)
         else:
             self._dispatch(topic, args)

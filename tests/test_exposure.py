@@ -613,7 +613,7 @@ REACHES = {
              "ctypes."),
     "network": ("urllib.request.", "http.client.", "socket.", "ssl.", "ftplib.", "smtplib.", "telnetlib."),
     # omaPOD's own ways to the network: every caller says where a request goes and which login it takes along.
-    "request": ("http.request", "http.open_url", "http.get_json", "self.fetch", "self._request",
+    "request": ("http.request", "http.open_url", "http.get_json", "self.fetch", "self._request", "self._ask",
                 "self._dav_request", "self.images.request", "images.request", "search.search",
                 "search.top_podcasts", "resolve_feed_url"),
     "sync": ("provider.upload_subscription_changes", "provider.upload_episode_actions", "provider.put_shared",
@@ -694,6 +694,47 @@ def census():
         walker.visit(ast.parse(path.read_text("utf-8"), str(path)))
         found |= walker.found
     return sorted(found)
+
+
+class SyncWrites(unittest.TestCase):
+    """A sync under way when the user logs out, or in again, must not write anything more: neither what the account
+    before had, nor what makes the next one skip something. So every change in sync/service.py is made in a block of
+    _writing(), which holds the lock a login change holds, and looks first whether the login is still the same."""
+
+    # What only reads, and refresh_all: it fetches podcasts that are in the library by then, whoever put them there.
+    HARMLESS = {"self.db": {"tx", "sync_generation", "sync_pending", "sync_seen", "scalar", "get_feeds", "get_feed_by_url",
+                            "get_episodes", "get_queue", "queue_ids", "find_episode_for_sync", "remote_downloads",
+                            "remote_download_states"},
+                "self.library": {"current_episode_id", "refresh_all", "download_queued"}, "self.settings": {"get"},
+                "self.credentials": {"get", "load"}, "conn": set()}
+    # These run where the login changes, on the main thread, and hold its lock themselves.
+    WITH_THE_LOCK = {"set_account", "_on_queue_changed"}
+
+    def test_every_change_a_sync_makes_belongs_to_its_login(self):
+        tree = ast.parse((ROOT / "omapod" / "sync" / "service.py").read_text("utf-8"))
+        service = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SyncService")
+        outside, inside = [], set()
+
+        def look(node, method, guarded):
+            if isinstance(node, ast.With):
+                locks = {_dotted(item.context_expr.func) for item in node.items
+                         if isinstance(item.context_expr, ast.Call)}
+                guarded = guarded or "self._writing" in locks or (method in self.WITH_THE_LOCK and "self.db.tx" in locks)
+            if isinstance(node, ast.Call):
+                owner, _dot, name = _dotted(node.func).rpartition(".")
+                if owner in self.HARMLESS and name not in self.HARMLESS[owner]:
+                    if guarded:
+                        inside.add(f"{method}: {owner}.{name}")
+                    else:
+                        outside.append(f"{method}, line {node.lineno}: {owner}.{name}")
+            for child in ast.iter_child_nodes(node):
+                look(child, method, guarded)
+
+        for method in service.body:
+            if isinstance(method, ast.FunctionDef):
+                look(method, method.name, False)
+        self.assertEqual(outside, [])
+        self.assertGreater(len(inside), 15)  # it does see them
 
 
 class Census(unittest.TestCase):

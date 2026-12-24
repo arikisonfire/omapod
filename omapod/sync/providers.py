@@ -124,7 +124,25 @@ def _actions(data):
     return result
 
 
-class GpodderNet:
+class SyncServer:
+    """What the sync servers have in common: how they are asked, with the user's login (_auth)."""
+
+    timeout = 60
+
+    def check(self):
+        """Called before a request goes out and again when its answer is there. SyncService.provider() puts a check of
+        the login in its place that raises once the login is over: nothing more is sent for it then, and an answer that
+        was under way is not used any more."""
+
+    def _ask(self, url, **request):
+        self.check()
+        try:
+            return http.request(url, auth=self._auth, timeout=self.timeout, **request)
+        finally:
+            self.check()
+
+
+class GpodderNet(SyncServer):
     name = "gpodder"
     title = "gpodder.net"
     shares_files = False
@@ -138,7 +156,6 @@ class GpodderNet:
         self.password = password
         self.device_id = device_id
         self._auth = (username, password)
-        self.timeout = 60
 
     def _url(self, path, **query):
         url = self.base + path
@@ -154,11 +171,9 @@ class GpodderNet:
             data = json.dumps(scrub_logins(payload)).encode("utf-8")
             headers["Content-Type"] = "application/json; charset=utf-8"
         try:
-            response = http.request(url, method=method, data=data, headers=headers, auth=self._auth,
-                                    timeout=self.timeout)
+            return self._ask(url, method=method, data=data, headers=headers)
         except http.HttpError as error:
             raise _check(error) from None
-        return response
 
     def login(self):
         user = quote(self.username, safe="")
@@ -212,7 +227,7 @@ class GpodderNet:
         return timestamp
 
 
-class Nextcloud:
+class Nextcloud(SyncServer):
     name = "nextcloud"
     title = "Nextcloud"
     # Queue and favorites are not part of the gpodder API; omaPOD computers share them as files in the
@@ -231,7 +246,6 @@ class Nextcloud:
         self.cert_sha256 = cert_sha256
         self._auth = (username, password)
         self._user_id = None
-        self.timeout = 60
 
     def _url(self, path, **query):
         url = f"{self.base}/index.php/apps/gpoddersync{path}"
@@ -246,8 +260,7 @@ class Nextcloud:
             data = json.dumps(scrub_logins(payload)).encode("utf-8")  # see GpodderNet._request
             headers["Content-Type"] = "application/json"
         try:
-            return http.request(url, method=method, data=data, headers=headers, auth=self._auth,
-                                timeout=self.timeout, cert_sha256=self.cert_sha256)
+            return self._ask(url, method=method, data=data, headers=headers, cert_sha256=self.cert_sha256)
         except http.HttpError as error:
             if error.status == 404:
                 raise SyncError(_("The GPodder Sync app is not installed on this Nextcloud.")) from None
@@ -255,8 +268,8 @@ class Nextcloud:
 
     def _dav_request(self, url, method="GET", data=None, headers=None):
         """WebDAV and OCS calls; HttpError comes through so callers can react to the status."""
-        return http.request(url, method=method, data=data, headers={"OCS-APIRequest": "true", **(headers or {})},
-                            auth=self._auth, timeout=self.timeout, cert_sha256=self.cert_sha256)
+        return self._ask(url, method=method, data=data, headers={"OCS-APIRequest": "true", **(headers or {})},
+                         cert_sha256=self.cert_sha256)
 
     def _file_url(self, name=""):
         if self._user_id is None:

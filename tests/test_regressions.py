@@ -1,4 +1,5 @@
-"""Bugs found in the review before 0.1.6, a test for each; what must not change along with them has one, too."""
+"""Bugs found in the reviews before 0.1.6 and 0.1.7, a test for each; what must not change along with them has one,
+too."""
 
 import gzip
 import json
@@ -242,6 +243,119 @@ class EpisodesOfAFeed(WithLibrary):
         for written in ("mailto:someone@h.example", "file:///etc/passwd", ""):
             with self.subTest(written), self.assertRaises(HttpError):
                 self.library.preview(written)
+
+
+class Meanwhile(WithLibrary):
+    """A podcast is removed, or gets another address, while something for it is still under way."""
+
+    def setUp(self):
+        super().setUp()
+        self.url = self.web.base
+        self.feed_id = self.subscribe(item("a", self.url + "/a.mp3", "A"))
+
+    def asked(self, action):
+        """action(), once, when the podcast's server has answered and before omaPOD has the answer."""
+        from omapod.net import http
+
+        real, done = http.request, []
+
+        def request(url, *args, **options):
+            try:
+                return real(url, *args, **options)
+            finally:
+                if url == self.url + "/feed" and not done:
+                    done.append(1)
+                    action()
+
+        return mock.patch.object(http, "request", request)
+
+    def another(self):
+        """The podcast goes, another one comes."""
+        self.library.unsubscribe([self.feed_id])
+        with self.db.tx() as conn:
+            self.other = self.db.insert_feed(conn, {"url": self.url + "/other", "title": "Other", "state": 1})
+
+    def test_numbers_are_not_given_out_again(self):
+        """Podcasts, episodes and what waits for the sync server got the numbers of ones that had just gone."""
+        episode_id = self.db.get_episodes(feed_id=self.feed_id)[0].id
+        self.settings.set("sync_provider", "nextcloud")
+        self.library.sync_feed("https://example.org/a", True)
+        waiting = self.db.sync_pending("sub")[0][0]
+        self.library.unsubscribe([self.feed_id])
+        self.db.sync_remove([row_id for row_id, _entry in self.db.sync_pending("sub")])
+        again = self.subscribe(item("b", self.url + "/b.mp3", "B"))
+        self.assertGreater(again, self.feed_id)
+        self.assertGreater(self.db.get_episodes(feed_id=again)[0].id, episode_id)
+        self.assertGreater(self.db.sync_pending("sub")[0][0], waiting)
+
+    def test_nor_those_the_log_of_an_older_library_names(self):
+        """Its button "Retry" downloads by number."""
+        self.db.execute("DELETE FROM meta WHERE key LIKE 'here:%'")
+        self.db.add_log("feed", 7, "Gone", "https://example.org/gone", False, "Error")
+        self.db.add_log("media", 70, "Gone", "https://example.org/gone.mp3", False, "Error")
+        feed_id = self.subscribe(item("b", self.url + "/b.mp3", "B"), path="/b")
+        self.assertEqual((feed_id, self.db.get_episodes(feed_id=feed_id)[0].id), (8, 71))
+
+    def test_the_answer_for_a_podcast_that_is_gone(self):
+        """The one that came after it got its title and its episodes."""
+        self.serve(item("a", self.url + "/a.mp3", "A"), item("b", self.url + "/b.mp3", "B"))
+        with self.asked(self.another):
+            result = self.library.refresh_feed(self.feed_id, force=True)
+        self.assertEqual((result.error, result.new_ids), ("", []))
+        self.assertEqual((self.db.get_feed(self.other).title, self.titles(self.other)), ("Other", []))
+
+    def test_an_error_for_a_podcast_that_is_gone(self):
+        """It was noted for the one that came after it, up to asking for its password."""
+        from omapod.events import bus
+
+        asked = []
+        self.addCleanup(bus.unsubscribe, bus.subscribe("auth-required", asked.append))
+        for status in (401, 404, 500):
+            with self.subTest(status):
+                self.feed_id = self.subscribe(item("a", self.url + "/a.mp3", "A"))
+                self.web.routes["/feed"] = (status, {}, b"")
+                with self.asked(self.another):
+                    result = self.library.refresh_feed(self.feed_id, force=True)
+                self.assertEqual((result.error, self.db.get_feed(self.other).refresh_error), ("", ""))
+                self.assertEqual((list(self.db.get_log()), asked), ([], []))
+                self.library.unsubscribe([self.other])
+
+    def test_the_answer_from_an_address_that_was_changed(self):
+        """The new address was asked only for what is newer than the version of the old one, and an address the user
+        had just typed gave way to where the old one had moved."""
+        body, typed = rss(item("b", self.url + "/b.mp3", "B")), self.url + "/typed"
+        self.web.routes["/moved"] = (200, {**FEED, "ETag": '"old"'}, body)
+        for name, answer in (("version", (200, {**FEED, "ETag": '"old"'}, body)),
+                             ("moved", (301, {"Location": self.url + "/moved"}, b""))):
+            with self.subTest(name):
+                self.db.update_feed(self.feed_id, url=self.url + "/feed", etag="")
+                self.web.routes["/feed"] = answer
+                with self.asked(lambda: self.library.edit_feed_url(self.feed_id, typed)):
+                    self.library.refresh_feed(self.feed_id, force=True)
+                feed = self.db.get_feed(self.feed_id)
+                self.assertEqual((feed.url, feed.etag, self.titles(feed.id)), (typed, "", ["A"]))
+
+    def test_a_folder_that_is_removed_while_it_is_read(self):
+        folder = Path(self.tmp) / "music"
+        folder.mkdir()
+        feed_id = self.library.add_local_folder(str(folder))
+        shutil.copy(FIX / "tone.mp3", folder / "one.mp3")
+        real = self.library._media_files
+
+        def reads(path):
+            files = real(path)
+            self.library.unsubscribe([feed_id])
+            return files
+
+        with mock.patch.object(self.library, "_media_files", reads):
+            self.assertEqual(self.library.refresh_feed(feed_id).error, "")
+        self.assertEqual((list(self.db.get_log()), self.titles(feed_id)), ([], []))
+
+    def test_chapters_of_an_episode_that_is_gone(self):
+        episode_id = self.db.get_episodes(feed_id=self.feed_id)[0].id
+        self.library.unsubscribe([self.feed_id])
+        self.db.set_chapters(episode_id, [{"start": 0, "title": "Intro"}], "pod")
+        self.assertEqual(list(self.db.query("SELECT * FROM chapters")), [])
 
 
 class WhatFeedsCanContain(unittest.TestCase):
@@ -506,7 +620,7 @@ class Downloads(WithLibrary):
         self.assertEqual(Path(self.fetch(episode_id).file_path).read_bytes(), self.audio)
 
     def test_what_another_podcast_left_under_the_number_is_not_continued(self):
-        """SQLite gives the numbers of deleted episodes out again, and unfinished downloads are named by them."""
+        """Up to 0.1.6 an episode could get the number of a deleted one, and unfinished downloads are named by them."""
         episode_id = self.episode("/old.mp3")
         self.web.routes["/old.mp3"] = self.ranged(cut=9000)
         self.fetch(episode_id)
@@ -516,9 +630,8 @@ class Downloads(WithLibrary):
         self.library.unsubscribe([self.db.get_episode(episode_id).feed_id])
         self.assertFalse(part.exists())  # nor does it stay behind
         again = self.episode("/new.mp3")
-        self.assertEqual(again, episode_id)
         self.folder().mkdir(parents=True, exist_ok=True)
-        part.write_bytes(left_over)
+        (self.folder() / f".{again}.part").write_bytes(left_over)
         self.web.routes["/new.mp3"] = self.ranged(audio=bytes(reversed(self.audio)))
         self.assertEqual(Path(self.fetch(again).file_path).read_bytes(), bytes(reversed(self.audio)))
 

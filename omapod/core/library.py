@@ -223,13 +223,14 @@ class Library:
 
     def sync_feed(self, url, added):
         url = sync_feed_address(url)  # "" for a folder, and for anything that is not a plain web address
-        if not self.sync_enabled() or not url:
-            return
-        kind = "sub"
-        for row_id, payload in self.db.sync_pending(kind):
-            if payload.get("url") == url:
-                self.db.sync_remove([row_id])
-        self.db.sync_enqueue(kind, {"url": url, "action": "add" if added else "remove"})
+        with self.db.tx():  # not while the login changes (SyncService.set_account)
+            if not self.sync_enabled() or not url:
+                return
+            kind = "sub"
+            for row_id, payload in self.db.sync_pending(kind):
+                if payload.get("url") == url:
+                    self.db.sync_remove([row_id])
+            self.db.sync_enqueue(kind, {"url": url, "action": "add" if added else "remove"})
         bus.emit("sync-requested")
 
     def sync_action(self, episode, action, started=-1, position=-1, total=-1):
@@ -250,7 +251,10 @@ class Library:
             payload["guid"] = episode.guid
         if action == "play":
             payload.update(started=int(started), position=int(position), total=int(total))
-        self.db.sync_enqueue("action", payload)
+        with self.db.tx():  # not while the login changes (SyncService.set_account)
+            if not self.sync_enabled():
+                return
+            self.db.sync_enqueue("action", payload)
         # Positions go up within seconds, not with the next sync: a phone that syncs in between would never get
         # them (servers hand out only actions newer than its last sync).
         bus.emit("sync-push" if action == "play" else "sync-requested")
@@ -405,7 +409,7 @@ class Library:
         with self._feed_lock(feed_id):
             feed = self.db.get_feed(feed_id)
             if feed is None:
-                return RefreshResult(feed_id, error="gone")
+                return RefreshResult(feed_id)
             try:
                 return self._refresh_local(feed) if feed.is_local else self._refresh_feed(feed, force, full)
             except Exception as error:
@@ -414,9 +418,7 @@ class Library:
                 import traceback
 
                 traceback.print_exc()
-                result = RefreshResult(feed_id, error=_("Unknown error"))
-                self._refresh_failed(feed, result.error, repr(error))
-                return result
+                return RefreshResult(feed_id, error=self._refresh_failed(feed, _("Unknown error"), repr(error)))
 
     def _refresh_feed(self, feed, force, full):
         feed_id = feed.id
@@ -439,32 +441,35 @@ class Library:
                     pages.append(page)
                     next_url = page.next_page_url
         except http.NotModified:
-            self.db.update_feed(feed_id, last_refresh=now_s(), refresh_error="")
+            with self.db.tx():
+                if not self._outdated(feed):
+                    self.db.update_feed(feed_id, last_refresh=now_s(), refresh_error="")
             result.not_modified = True
             return result
         except AuthRequired as error:
             # A host the feed redirects to never gets the podcast's password, so entering it again would not
             # help: name the host that asks instead.
             withheld = http.withheld(feed.url, error.url)
-            result.error = withheld or _("Authentication error. Make sure that username and password are "
-                                         "correct.")
-            self._refresh_failed(feed, result.error, f"HTTP 401: {error.url}" if withheld else "HTTP 401")
-            if not withheld:
+            result.error = self._refresh_failed(
+                feed, withheld or _("Authentication error. Make sure that username and password are correct."),
+                f"HTTP 401: {error.url}" if withheld else "HTTP 401")
+            if result.error and not withheld:
                 bus.emit("auth-required", feed_id)
             return result
         except http.HttpError as error:
-            result.error = str(error)
-            self._refresh_failed(feed, result.error, error.detail)
+            result.error = self._refresh_failed(feed, str(error), error.detail)
             return result
         except NotAFeedError as error:
-            result.error = _("The podcast host's server sent a website, not a podcast.")
-            self._refresh_failed(feed, result.error, str(error))
+            result.error = self._refresh_failed(feed, _("The podcast host's server sent a website, not a podcast."),
+                                                str(error))
             return result
         except FeedParseError as error:
-            result.error = _("The podcast host's server sent a broken podcast feed.")
-            self._refresh_failed(feed, result.error, str(error))
+            result.error = self._refresh_failed(feed, _("The podcast host's server sent a broken podcast feed."),
+                                                str(error))
             return result
         with self.db.tx() as conn:
+            if self._outdated(feed):
+                return result
             for page in pages:
                 result.new_ids += self._merge(conn, feed_id, page, first_fetch=False,
                                               update_meta=page is pages[0])
@@ -477,10 +482,21 @@ class Library:
             self._after_new_episodes(feed_id, result.new_ids)
         return result
 
+    def _outdated(self, feed):
+        """Whether the podcast was removed, or given another address, since `feed` was read: what its server said, or
+        its folder held, no longer counts. Asked under the lock of the write that depends on it."""
+        now = self.db.get_feed(feed.id)
+        return now is None or now.url != feed.url
+
     def _refresh_failed(self, feed, reason, detail):
-        self.db.update_feed(feed.id, refresh_error=reason)
-        self.db.add_log("feed", feed.id, feed.display_title, feed.url, False, reason, detail)
+        """Notes why a podcast could not be refreshed. Returns the reason, "" when that no longer matters."""
+        with self.db.tx():
+            if self._outdated(feed):
+                return ""
+            self.db.update_feed(feed.id, refresh_error=reason)
+            self.db.add_log("feed", feed.id, feed.display_title, feed.url, False, reason, detail)
         bus.emit("downloads-changed")
+        return reason
 
     def _move_feed(self, feed, new_url):
         # The feed or its server names the new address: only a plain web address, and never with a login in it
@@ -493,10 +509,13 @@ class Library:
             # redirects (the new host never gets the password); moving to another host is up to the user, by
             # editing the address.
             return
-        self.db.update_feed(feed.id, url=new_url)
-        if feed.state == FEED_SUBSCRIBED:
-            self.sync_feed(feed.url, False)
-            self.sync_feed(new_url, True)
+        with self.db.tx():
+            if self._outdated(feed):
+                return
+            self.db.update_feed(feed.id, url=new_url)
+            if feed.state == FEED_SUBSCRIBED:
+                self.sync_feed(feed.url, False)
+                self.sync_feed(new_url, True)
 
     def _merge(self, conn, feed_id, parsed, first_fetch, update_meta=True):
         """Merge a parsed feed into the database, AntennaPod style. Returns ids of new episodes."""
@@ -707,18 +726,20 @@ class Library:
         result = RefreshResult(feed.id)
         if not chosen_folder(feed.url):
             # From an imported library: its folder is read only once the user has chosen it on this computer.
-            result.error = _("Choose this folder under Add podcast → Add local folder to use it on this computer.")
-            self._refresh_failed(feed, result.error, str(folder))
+            result.error = self._refresh_failed(
+                feed, _("Choose this folder under Add podcast → Add local folder to use it on this computer."),
+                str(folder))
             return result
         if not folder.is_dir():
-            result.error = _("The folder does not exist any more.")
-            self._refresh_failed(feed, result.error, str(folder))
+            result.error = self._refresh_failed(feed, _("The folder does not exist any more."), str(folder))
             return result
         files, unwritable, blocked = self._media_files(folder)
         cover = next((p for p in folder.iterdir() if p.is_file() and p.stem.lower() in ("cover", "folder", "front")
                       and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp") and _writable_name(p)), None)
         problem = detail = ""
         with self.db.tx() as conn:
+            if self._outdated(feed):
+                return result
             rows = {r["guid"]: r for r in self.db.feed_episode_rows(conn, feed.id)}
             for guid, (path, stat) in files.items():
                 row = rows.get(guid)
@@ -1020,9 +1041,14 @@ class Library:
                 self._sort_queue(conn, self.settings.get("queue_sort"))
         if added:
             self._changed(added, queue=True)
-            if self.settings.get("auto_download_queue"):
-                threading.Thread(target=self.auto_download, daemon=True).start()
+            self.download_queued()
         return added
+
+    def download_queued(self):
+        """Downloads what is in the queue now, if the user wants that. Another thread does it and reads the queue
+        itself, so this is not for the inside of a transaction."""
+        if self.settings.get("auto_download_queue"):
+            threading.Thread(target=self.auto_download, daemon=True).start()
 
     def remove_from_queue(self, ids):
         with self.db.tx() as conn:
@@ -1058,7 +1084,7 @@ class Library:
         bus.emit("queue-changed")
 
     def replace_queue(self, ids):
-        """Take over the queue another computer shared (queue sync)."""
+        """Take over the queue another computer shared (queue sync). Followed by download_queued()."""
         ids = list(dict.fromkeys(int(i) for i in ids))
         with self.db.tx() as conn:
             self.db.set_queue_order(conn, ids)
@@ -1066,8 +1092,6 @@ class Library:
                 conn.execute(f"UPDATE episodes SET state = 0 WHERE state = -1 AND id IN ({','.join('?' * len(ids))})",
                              ids)
         self._changed(ids, queue=True)
-        if ids and self.settings.get("auto_download_queue"):
-            threading.Thread(target=self.auto_download, daemon=True).start()
 
     def clear_queue(self):
         with self.db.tx() as conn:

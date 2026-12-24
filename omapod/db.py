@@ -607,11 +607,25 @@ class Database:
         self.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                      (key, whole_text(str(value))))
 
-    # Facts about files of this computer: which file the start of a download belongs to ("part", by episode), where
-    # the files of an added folder are ("mounts", by podcast). They do not come along with an imported library (rebuild).
+    # Facts about this computer: which file the start of a download belongs to ("part", by episode), where the files of
+    # an added folder are ("mounts", by podcast), the last id given out ("last", by table), how often the sync login
+    # changed ("sync"). They do not come along with an imported library (rebuild).
 
     def get_here(self, kind, ref_id, default=None):
         return self.get_meta(f"here:{kind}:{ref_id}", default)
+
+    def _new_id(self, conn, table):
+        """The id for a new row of `table`: one that no row had before, also none that is gone. Whatever still names
+        that one (a refresh or an upload under way, the download log) must not find another in its place. By itself
+        SQLite gives the highest id out again once its row is deleted."""
+        last = self.get_here("last", table)
+        if last is None:  # nothing noted yet: a library from omaPOD up to 0.1.6, or an imported one
+            kind = {"feeds": "feed", "episodes": "media"}.get(table)
+            last = conn.execute("SELECT MAX(ref_id) FROM download_log WHERE kind = ?", (kind,)).fetchone()[0] or 0
+        highest = conn.execute(f"SELECT MAX(id) FROM {table}").fetchone()[0] or 0
+        new = max(highest, int(last)) + 1
+        self.set_here("last", table, new)
+        return new
 
     def set_here(self, kind, ref_id, value):
         self.set_meta(f"here:{kind}:{ref_id}", value)
@@ -657,8 +671,8 @@ class Database:
     def insert_feed(self, conn, values):
         values = _feed_values(values)
         cols = [c for c in FEED_COLUMNS if c in values]
-        sql = f"INSERT INTO feeds ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})"
-        return conn.execute(sql, [_encode(values[c]) for c in cols]).lastrowid
+        sql = f"INSERT INTO feeds (id, {', '.join(cols)}) VALUES (?, {', '.join('?' * len(cols))})"
+        return conn.execute(sql, [self._new_id(conn, "feeds")] + [_encode(values[c]) for c in cols]).lastrowid
 
     def update_feed(self, feed_id, conn=None, **values):
         values = _feed_values(values)
@@ -749,8 +763,8 @@ class Database:
     def insert_episode(self, conn, values):
         values = _episode_values(values)
         cols = [c for c in EPISODE_COLUMNS if c in values]
-        sql = f"INSERT INTO episodes ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})"
-        return conn.execute(sql, [_encode(values[c]) for c in cols]).lastrowid
+        sql = f"INSERT INTO episodes (id, {', '.join(cols)}) VALUES (?, {', '.join('?' * len(cols))})"
+        return conn.execute(sql, [self._new_id(conn, "episodes")] + [_encode(values[c]) for c in cols]).lastrowid
 
     def update_episode(self, episode_id, conn=None, **values):
         values = _episode_values(values)
@@ -832,6 +846,8 @@ class Database:
 
     def set_chapters(self, episode_id, chapters, source):
         with self.tx() as conn:
+            if conn.execute("SELECT 1 FROM episodes WHERE id = ?", (episode_id,)).fetchone() is None:
+                return  # removed while its chapters were on their way
             conn.execute("DELETE FROM chapters WHERE episode_id = ?", (episode_id,))
             conn.executemany(
                 "INSERT INTO chapters(episode_id, start_ms, title, url, image_url, source) VALUES(?, ?, ?, ?, ?, ?)",
@@ -874,8 +890,10 @@ class Database:
     # -- sync queue --------------------------------------------------------
 
     def sync_enqueue(self, kind, payload):
-        self.execute("INSERT INTO sync_queue(kind, payload, created) VALUES(?, ?, ?)",
-                     (kind, json.dumps(scrub_logins(payload), ensure_ascii=False), now_s()))
+        with self.tx() as conn:
+            conn.execute("INSERT INTO sync_queue(id, kind, payload, created) VALUES(?, ?, ?, ?)",
+                         (self._new_id(conn, "sync_queue"), kind, json.dumps(scrub_logins(payload), ensure_ascii=False),
+                          now_s()))
 
     def sync_pending(self, kind):
         rows = self.query("SELECT id, payload FROM sync_queue WHERE kind = ? ORDER BY id", (kind,))
@@ -896,8 +914,15 @@ class Database:
         placeholders = ",".join("?" * len(ids))
         self.execute(f"DELETE FROM sync_queue WHERE id IN ({placeholders})", ids)
 
+    def sync_generation(self):
+        """Goes up with every login and logout (sync_clear). A sync belongs to the one it began with, and counts no more
+        once that is over (sync.service.SyncService._check)."""
+        return int(self.get_here("sync", "generation", 0))
+
     def sync_clear(self):
+        """For another login, or none: forgets what waits for the server and what is known from it."""
         with self.tx() as conn:
+            self.set_here("sync", "generation", self.sync_generation() + 1)
             conn.execute("DELETE FROM sync_queue")
             conn.execute("DELETE FROM sync_seen")
             conn.execute("DELETE FROM remote_downloads")
