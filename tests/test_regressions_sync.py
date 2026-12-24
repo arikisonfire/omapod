@@ -1,4 +1,4 @@
-"""Bugs in the synchronization found in the reviews before 0.1.6 and 0.1.7, a test for each."""
+"""Bugs in the synchronization found in the reviews before 0.1.6, 0.1.7 and 0.1.8, a test for each."""
 
 import copy
 import json
@@ -21,6 +21,21 @@ def stamp(seconds):
 
 
 FUTURE = "2099-01-01T00:00:00"
+
+
+class MainLoop:
+    """Keeps what other threads hand to the main thread until it gets to it, as GLib does."""
+
+    def __init__(self):
+        self.waiting = []
+
+    def idle_add(self, function, *args):
+        self.waiting.append((function, args))
+
+    def run(self):
+        while self.waiting:
+            function, args = self.waiting.pop(0)
+            assert not function(*args), "GLib would call it again and again"
 
 
 class SyncCase(unittest.TestCase):
@@ -527,6 +542,93 @@ class LoginChanges(SyncCase):
             service._keep(provider, sync_last_actions=5)
         logout.join(5)
         self.assertEqual(service.settings.get("sync_last_actions"), 0)
+
+    def played_elsewhere(self, number, change=None):
+        """A sync in a thread of its own, with episode `number` in the player. What another device played reaches the
+        player through the main loop: change(service, folder) comes first. Returns the player, and what it, the library
+        and the settings had before the main loop got to it and afterwards."""
+        from omapod.events import bus
+        from omapod.player.controller import PlayerController
+
+        folder, loop = self.fresh(), MainLoop()
+        service = self.open(folder)
+        titles = {episode.title: episode.id for episode in service.db.get_episodes()}
+        service.db.set_meta("current_episode", next(titles[t] for t in titles if t.startswith(f"Episode {number}")))
+        player = service.library.player = PlayerController(service.library, service.settings, None)
+        self.addCleanup(bus.unsubscribe, ("episodes-changed", player._on_episodes_changed))
+        for topic, move in (("remote-playback", player.adopt_remote), ("remote-follow", player.follow_remote)):
+            self.addCleanup(bus.unsubscribe, bus.subscribe(topic, move))  # how the player heard of it up to 0.1.7
+        player.restore_last()
+
+        def state():
+            found = self.everything(service, service)
+            # When the queue was changed here, by whomever: it stays, and the next login begins with it.
+            found["settings"].pop("queue_sync_changed", None)
+            return {**found, "player": (player.episode and player.episode.title, player.position, player.status)}
+
+        with mock.patch.object(bus, "_glib", loop):
+            sync = threading.Thread(target=service.run)
+            sync.start()
+            sync.join(20)
+            self.assertTrue(service.settings.get("sync_last_success"))
+            if change is not None:
+                change(service, folder)
+            before = state()
+            with mock.patch("traceback.print_exc") as failed:  # all that would tell of an error in there
+                loop.run()
+            self.assertFalse(failed.called)
+        service.close()
+        return player, before, state()
+
+    def test_the_player_moves_to_what_another_device_played(self):
+        """Episode 2 was heard there last, episode 3 to the end."""
+        for number in (1, 2, 3):
+            with self.subTest(loaded=number):
+                player, before, _after = self.played_elsewhere(number)
+                self.assertTrue(before["player"][0].startswith(f"Episode {number}"))
+                self.assertTrue(player.episode.title.startswith("Episode 2"))
+                self.assertEqual((player.position, player.status), (50000, "paused"))
+                self.assertEqual(player.library.db.get_meta("current_episode"), str(player.episode.id))
+
+    def test_the_player_gets_to_it_when_the_login_is_over(self):
+        """It moved all the same, and what it had loaded then was stored."""
+        for name, login, elsewhere in self.changes():
+            def change(service, folder):
+                app = self.open(folder) if elsewhere else service
+                app.set_account(login)
+
+            for number in (1, 2, 3):
+                with self.subTest(name, loaded=number):
+                    _player, before, after = self.played_elsewhere(number, change)
+                    self.assertTrue(after["player"][0].startswith(f"Episode {number}"))
+                    self.assertEqual(before, after)
+
+    def test_a_login_change_waits_for_the_player(self):
+        """What it stores is stored while the login lasts that it was found out for."""
+        from omapod.player.controller import PlayerController
+
+        for number, move in ((1, "follow_remote"), (2, "adopt_remote")):
+            with self.subTest(move):
+                real, waited = getattr(PlayerController, move), []
+
+                def moving(player, *args):
+                    logout = threading.Thread(target=service.set_account, args=(None,))
+                    logout.start()
+                    logout.join(0.2)
+                    waited.append(logout)
+                    self.assertTrue(logout.is_alive())
+                    return real(player, *args)
+
+                def before(found, _folder):
+                    nonlocal service
+                    service = found
+
+                service = None
+                with mock.patch.object(PlayerController, move, moving):
+                    player, _before, _after = self.played_elsewhere(number, before)
+                waited[0].join(5)
+                self.assertFalse(service.settings.get("sync_provider"))
+                self.assertEqual(player.position, 50000)
 
     def test_the_password_of_the_login_before(self):
         """It was written back when its server turned out to have https."""

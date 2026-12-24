@@ -49,34 +49,43 @@ class EventBus:
     def deferred(self):
         """What this thread emits in here goes out at the end. Meant to go around a transaction: whoever hears of a
         change reads the library, and would still find what was there before."""
-        if getattr(self._deferred, "events", None) is not None:
+        if getattr(self._deferred, "calls", None) is not None:
             yield  # inside of another one
             return
-        self._deferred.events = []
+        self._deferred.calls = []
         try:
             yield
         finally:
-            events, self._deferred.events = self._deferred.events, None
-            for topic, args in events:
-                self.emit(topic, *args)
+            calls, self._deferred.calls = self._deferred.calls, None
+            for function, args in calls:
+                self.call(function, *args)
 
     def emit(self, topic, *args):
-        if getattr(self._deferred, "events", None) is not None:
-            self._deferred.events.append((topic, args))
+        self.call(self._dispatch, topic, args)
+
+    def call(self, function, *args):
+        """Runs function(*args) where callbacks run: on the main thread, or right here without a main loop. From another
+        thread that is later, when what led to it may no longer be so."""
+        if getattr(self._deferred, "calls", None) is not None:
+            self._deferred.calls.append((function, args))
         elif self._glib is not None and threading.current_thread() is not threading.main_thread():
-            self._glib.idle_add(self._dispatch, topic, args)
+            self._glib.idle_add(self._run, function, args)
         else:
-            self._dispatch(topic, args)
+            self._run(function, args)
 
     def _dispatch(self, topic, args):
         with self._lock:
             callbacks = list(self._subscribers.get(topic, []))
         for callback in callbacks:
-            try:
-                callback(*args)
-            except Exception:
-                traceback.print_exc()
-        return False
+            self._run(callback, args)
+
+    @staticmethod
+    def _run(function, args):
+        try:
+            function(*args)
+        except Exception:
+            traceback.print_exc()
+        return False  # once is enough for GLib
 
 
 bus = EventBus()

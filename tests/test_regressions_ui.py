@@ -1,4 +1,4 @@
-"""Bugs in the windows and dialogs found in the review before 0.1.6, a test for each."""
+"""Bugs in the windows and dialogs found in the reviews before 0.1.6 and 0.1.8, a test for each."""
 
 import os
 import shutil
@@ -70,6 +70,10 @@ class Interface(unittest.TestCase):
         return until()
 
     def settle(self):
+        """What waits for the main loop by now has had its turn afterwards, also behind a window that is being drawn."""
+        turn = []
+        GLib.idle_add(turn.append, True)
+        self.assertTrue(self.main_loop(lambda: bool(turn)))
         self.main_loop(seconds=0.05)
 
     def open_preferences(self):
@@ -483,6 +487,76 @@ class Settings(Interface):
             self.assertTrue(self.main_loop(lambda: bool(self.dialogs)))
         self.assertLess(self.dialogs[0].get_extra_child().measure(Gtk.Orientation.HORIZONTAL, -1).natural, 2500)
 
+    def test_a_login_that_was_given_up_for_another(self):
+        """Its server took its time. When it answered at last, that account took the place of the one the user had
+        logged in to instead, and what is subscribed and heard here went there."""
+        from omapod.sync.providers import SyncError
+        from omapod.ui import preferences as module
+
+        accounts, preferences, others = [], self.open_preferences(), set(threading.enumerate())
+        self.app.sync = SimpleNamespace(set_account=lambda sync: accounts.append(sync["server"]))
+        self.app.sync_now = lambda: None
+
+        def until(condition):
+            self.assertTrue(self.main_loop(condition, 5))
+
+        def ended(running=0):
+            until(lambda: len(set(threading.enumerate()) - others) <= running)
+            self.settle()
+
+        def log_in(server):
+            preferences._gpodder_devices(server, "user", "pass")
+
+        def choose_device():
+            until(lambda: bool(self.dialogs))
+            self.answer("ok")
+
+        def another_server():
+            log_in("fast.example")
+            choose_device()
+            until(lambda: bool(accounts))
+
+        def nextcloud():
+            preferences._run_nextcloud_flow("https://cloud.example")
+
+        for step in ("login", "configure_device"):
+            for says_no in (False, True):
+                for other in (None, another_server, nextcloud):
+                    with self.subTest(step=step, says_no=says_no, other=other and other.__name__):
+                        accounts.clear(), self.dialogs.clear(), self.said.clear()
+                        answer, cloud = threading.Event(), threading.Event()
+
+                        def asked(server, what):
+                            if (server, what) == ("slow.example", step):
+                                answer.wait(5)
+                                if says_no:
+                                    raise SyncError("no")
+
+                        def client(server, *_args):
+                            return SimpleNamespace(login=lambda: asked(server, "login"), devices=lambda: [],
+                                                   configure_device=lambda *_args: asked(server, "configure_device"))
+
+                        def start(_flow):
+                            cloud.wait(5)
+                            raise SyncError("the end")
+
+                        with mock.patch.object(module, "GpodderNet", client), \
+                                mock.patch.object(module.NextcloudLoginFlow, "start", start):
+                            log_in("slow.example")
+                            if step == "configure_device":
+                                choose_device()
+                            if other is not None:
+                                other()
+                            found = (list(accounts), list(self.dialogs), list(self.said))
+                            answer.set()
+                            ended(running=other is nextcloud)
+                            now = (accounts, self.dialogs, self.said)
+                            if other is not None:
+                                self.assertEqual(now, found)
+                            else:  # nobody else was asked: it goes on
+                                self.assertNotEqual(now, found)
+                            cloud.set()
+                            ended()
 
     def test_access_granted_while_cancel_is_clicked(self):
         """The app password the Nextcloud made at that moment stayed valid there, and nobody knew of it."""

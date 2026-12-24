@@ -246,12 +246,19 @@ class StubPlayer:
 
     def __init__(self, episode_id, status="paused"):
         self.episode_id, self.status = episode_id, status
+        self.adopted, self.followed = [], []
 
     def current_id(self):
         return self.episode_id
 
     def plays_here(self):
         return self.status in ("playing", "loading")
+
+    def adopt_remote(self, *args):
+        self.adopted.append(args)
+
+    def follow_remote(self, episode_id):
+        self.followed.append(episode_id)
 
 
 class SyncTest(unittest.TestCase):
@@ -775,14 +782,9 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.db.sync_pending("action"), [])
 
     def test_loaded_episode_moves_to_the_other_devices_position(self):
-        from omapod.events import bus
-
-        events = []
-        token = bus.subscribe("remote-playback", lambda *args: events.append(args))
-        self.addCleanup(bus.unsubscribe, token)
         service, ids = self.synced_library()
-        player = StubPlayer(ids["ep-3"])
-        self.library.player = player
+        player = self.library.player = StubPlayer(ids["ep-3"])
+        events = player.adopted
         self.phone_played("ep-3", 600, 1200)
         self.assertTrue(service.run())
         self.assertEqual(self.db.get_episode(ids["ep-3"]).position, 1200000)
@@ -801,13 +803,9 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(events[-1], (ids["ep-3"], 0, "finished"))
 
     def test_player_picks_up_what_another_device_played_last(self):
-        from omapod.events import bus
-
-        follows = []
-        token = bus.subscribe("remote-follow", follows.append)
-        self.addCleanup(bus.unsubscribe, token)
         service, ids = self.synced_library()
         self.library.player = StubPlayer(ids["ep-2"])
+        follows = self.library.player.followed
         self.db.update_episode(ids["ep-2"], last_played=(int(time.time()) - 7200) * 1000)  # heard here 2 h ago
         self.phone_played("ep1.mp3", 3600, 600, total=2710)
         self.phone_played("ep-3", 1800, 1200)  # the phone's latest

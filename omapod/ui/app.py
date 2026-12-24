@@ -110,6 +110,7 @@ class OmaPodApp(Adw.Application):
         self._push_pending = 0
         self._quitting = False
         self._update_noticed = False
+        self.login_attempt = None  # the login to a sync server the user began last, see preferences._begin_login
         self.restart_requested = False  # see preferences.restart_app
         self.ready = False
         GLib.set_application_name(APP_NAME)
@@ -162,8 +163,6 @@ class OmaPodApp(Adw.Application):
         bus.subscribe("auth-required", self._on_auth_required)
         bus.subscribe("sync-requested", self._schedule_sync)
         bus.subscribe("sync-push", self._schedule_push)
-        bus.subscribe("remote-playback", self.player.adopt_remote)
-        bus.subscribe("remote-follow", self.player.follow_remote)
         self.player.restore_last()
         self.library.cleanup_previews()
         GLib.timeout_add_seconds(3, self._startup_tasks)

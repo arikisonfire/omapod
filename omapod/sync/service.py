@@ -325,6 +325,19 @@ class SyncService:
             self._check(provider)
             yield conn
 
+    def _move_player(self, provider, move, *args):
+        """Has the player follow another device: move is one of its methods. The player lives on the main thread, which
+        gets to it later, and by then the login may be over. So move runs in a block of _writing() there: the player
+        moves, and what it has loaded is stored, while the login of this sync lasts, or not at all."""
+        def follow():
+            try:
+                with self._writing(provider):
+                    move(*args)
+            except AccountChanged:
+                pass
+
+        bus.call(follow)
+
     def _keep(self, provider, **values):
         """Settings that belong to the login of this sync. Written for another one, that one's first sync would not
         start from the beginning, and what is subscribed here would never reach it."""
@@ -724,7 +737,7 @@ class SyncService:
         for episode_id, _when, position, kind in applied:
             if episode_id == current:
                 # The player has this episode loaded, paused: it moves to the other device's position.
-                bus.emit("remote-playback", episode_id, position, kind)
+                self._move_player(provider, self.library.player.adopt_remote, episode_id, position, kind)
         return applied
 
     def _follow(self, provider, applied, activity):
@@ -737,13 +750,13 @@ class SyncService:
             return
         episode_id = max(unfinished, key=lambda a: a[1])[0]
         if episode_id == self.library.current_episode_id():
-            return  # already loaded; 'remote-playback' moved it
+            return  # already loaded; _apply_remote moved it
+        if self.library.player is not None:
+            self._move_player(provider, self.library.player.follow_remote, episode_id)
+            return
         with self._writing(provider):
-            if self.library.player is None:
-                # Without a window (the background refresh): omaPOD starts with it.
-                self.db.set_meta("current_episode", episode_id)
-            else:
-                bus.emit("remote-follow", episode_id)
+            # Without a window (the background refresh): omaPOD starts with it.
+            self.db.set_meta("current_episode", episode_id)
 
     def _repair_history(self, provider, remote):
         """Once: the history follows when episodes were last heard. omaPOD 0.1 put episodes finished elsewhere

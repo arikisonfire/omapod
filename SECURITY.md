@@ -99,8 +99,8 @@ system's proxy settings instead.
   page first decides the account. If you cancel, omaPOD asks the Nextcloud to forget the app password.
 - **Logging out of sync, or in again,** ends a synchronization that is under way, also one of the background
   refresh: nothing more is sent to that server, and nothing more of that account is written to your library or
-  your settings. A request that is already on its way cannot be called back; what the server answers to it is
-  discarded.
+  your settings, nor does the player still move to what was heard there. A request that is already on its way
+  cannot be called back; what the server answers to it is discarded.
 
 ### Logins in addresses
 

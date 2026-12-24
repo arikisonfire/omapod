@@ -736,6 +736,36 @@ class SyncWrites(unittest.TestCase):
         self.assertEqual(outside, [])
         self.assertGreater(len(inside), 15)  # it does see them
 
+    def test_what_a_sync_sets_going_on_the_main_thread(self):
+        """That runs later, and the login may be over by then. So what a sync says over the bus is only a reason to look
+        at the library again, as it is by then: these topics carry nothing of an account but a text to show. The one
+        thing that acts, the player that follows another device, goes through _move_player(), which looks there and
+        then whether the login is still the same."""
+        tree = ast.parse((ROOT / "omapod" / "sync" / "service.py").read_text("utf-8"))
+        told, handed_on, player = set(), [], []
+
+        def look(node, method, moving):
+            if isinstance(node, ast.FunctionDef):
+                method = method or node.name
+            if isinstance(node, ast.Call):
+                name = _dotted(node.func)
+                if name == "bus.emit":
+                    told.add(node.args[0].value)
+                elif name in ("bus.call", "GLib.idle_add", "threading.Thread"):
+                    handed_on.append(method)
+                moving = moving or name == "self._move_player"
+            if isinstance(node, ast.Attribute) and _dotted(node).startswith(("self.library.player.", "player.")):
+                player.append((node.attr, moving))
+            for child in ast.iter_child_nodes(node):
+                look(child, method, moving)
+
+        for node in next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "SyncService").body:
+            look(node, "", False)
+        self.assertEqual(told, {"sync-state", "sync-error", "message", "feeds-changed", "episodes-changed", "queue-changed",
+                                "downloads-changed", "sync-requested"})
+        self.assertEqual(handed_on, ["_move_player"])
+        self.assertEqual(sorted(player), [("adopt_remote", True), ("follow_remote", True), ("plays_here", False)])
+
 
 class Census(unittest.TestCase):
     def test_nothing_new_reaches_outside_without_a_look(self):

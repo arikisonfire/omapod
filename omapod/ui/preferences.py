@@ -600,6 +600,16 @@ class Preferences(Adw.PreferencesDialog):
         if key in ("sync_provider", "sync_last_attempt", "sync_last_success", "sync_last_error"):
             GLib.idle_add(lambda: (self._build_sync(), False)[1])
 
+    def _begin_login(self):
+        """Returns what the callbacks of this login go through: they no longer run once the user has begun another one.
+        A server can take its time, and its account must not take the place of the one the user chose instead."""
+        self.app.login_attempt = attempt = object()
+
+        def while_wanted(callback):
+            return lambda result: callback(result) if self.app.login_attempt is attempt else None
+
+        return while_wanted
+
     def _finish_login(self, provider, server, username, password, device_id="", cert_sha256=""):
         self.app.sync.set_account({"provider": provider, "server": server, "username": username,
                                    "password": password, "device_id": device_id, "cert_sha256": cert_sha256})
@@ -632,6 +642,7 @@ class Preferences(Adw.PreferencesDialog):
         dialog.present(self)
 
     def _run_nextcloud_flow(self, server, cert_sha256=""):
+        self._begin_login()
         flow = NextcloudLoginFlow(server, cert_sha256)
         waiting = Adw.AlertDialog(heading=_("Connecting to Nextcloud"),
                                   body=_("Contacting {host}…").format(host=host_of(flow.server)))
@@ -842,6 +853,8 @@ class Preferences(Adw.PreferencesDialog):
         dialog.present(self)
 
     def _gpodder_devices(self, server, username, password):
+        while_wanted = self._begin_login()
+
         def work():
             client = GpodderNet(server, username, password, default_device_id())
             client.login()
@@ -891,9 +904,9 @@ class Preferences(Adw.PreferencesDialog):
 
                     from .app import run_in_thread
 
-                    run_in_thread(create, lambda device: self._finish_login("gpodder", normalize_host(server), username,
-                                                                            password, device),
-                                  lambda error: self.toast(str(error), 6))
+                    run_in_thread(create, while_wanted(lambda device: self._finish_login(
+                                      "gpodder", normalize_host(server), username, password, device)),
+                                  while_wanted(lambda error: self.toast(str(error), 6)))
                 else:
                     self._finish_login("gpodder", normalize_host(server), username, password, chosen)
 
@@ -902,7 +915,8 @@ class Preferences(Adw.PreferencesDialog):
 
         from .app import run_in_thread
 
-        run_in_thread(work, done, lambda error: self.toast(_("Login failed: {error}").format(error=error), 6))
+        run_in_thread(work, while_wanted(done), while_wanted(
+            lambda error: self.toast(_("Login failed: {error}").format(error=error), 6)))
 
     # ------------------------------------------------------------ files
 
