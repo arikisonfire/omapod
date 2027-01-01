@@ -1,8 +1,9 @@
 """Episode downloads: a small worker pool with resume, progress and cancel.
 
-A download is written to <download folder>/<podcast>/.<episode id>.part and gets its name when it is complete. What
-arrived of one that was interrupted stays there, and the library remembers which file on which server it is the start
-of (Partial), so that it goes on only with the rest of that same file.
+A download is written to <download folder>/<podcast>/.omapod-<random>.part and gets its name when it is complete. The
+library notes that file before writing to it and which file on which server it is the start of (Partial). What arrived
+of a download that was interrupted stays, and goes on only with the rest of that same file. A .part file the library
+did not note is none of its own: several libraries can use one download folder.
 The download folder can be one the user chose, and one that other accounts write too (a shared media folder), so
 nothing in it is opened, truncated, renamed or deleted by its name: the podcast's folder is opened once, without
 following a symbolic link, and the file is created in it, written through its open descriptor and renamed
@@ -19,12 +20,13 @@ import threading
 import time
 import urllib.error
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from ..config import is_same_file, name_taken, open_partial, open_podcast_folder, partial_name
+from ..config import (create_partial, downloads_dir, is_partial_name, is_same_file, move_into, open_partial,
+                      open_podcast_folder)
 from ..events import bus
 from ..i18n import _
 from ..util import safe_filename
@@ -65,28 +67,40 @@ class Job:
 
 @dataclass
 class Partial:
-    """Which file the start in a .part file belongs to: its address and what the server said about it. Many hosts put
-    other advertisements into an episode for every request, and the ids of episodes are given anew when a podcast goes:
-    the start of one file with the end of another would be a broken episode."""
+    """The .part file of an episode (`name` in the podcast's `folder`), and which file it is the start of: its address
+    and what the server said about it. Many hosts put other advertisements into an episode for every request: the
+    start of one file with the end of another would be a broken episode."""
+    folder: str = ""
+    name: str = ""
     url: str = ""
     etag: str = ""
     modified: str = ""
     total: int = 0
 
-    @classmethod
-    def of(cls, url, response, total):
+    def start_of(self, url, response, total):
+        """The same .part file, now with the start of what the server sends."""
         etag, modified = (response.headers.get(name) or "" for name in ("ETag", "Last-Modified"))
         # They go back to the server in a header. A weak ETag names no exact file.
-        return cls(url, etag if http.sendable(etag) and not etag.startswith("W/") else "",
-                   modified if http.sendable(modified) else "", total)
+        return replace(self, url=url, etag=etag if http.sendable(etag) and not etag.startswith("W/") else "",
+                       modified=modified if http.sendable(modified) else "", total=total)
 
     @classmethod
     def load(cls, text):
+        """Only a complete local record authorizes cleanup. Records through 0.1.8 have a URL but no name."""
         try:
             values = json.loads(text or "")
-            return cls(str(values["url"]), str(values["etag"]), str(values["modified"]), int(values["total"]))
-        except (ValueError, TypeError, KeyError):
-            return cls()
+            if not isinstance(values, dict):
+                return cls()
+            if set(values) == {"url", "etag", "modified", "total"} and isinstance(values["url"], str):
+                return cls(url=values["url"])
+            folder = values["folder"]
+            if (isinstance(folder, str) and folder not in ("", ".", "..") and "/" not in folder and "\x00" not in folder
+                    and is_partial_name(values["name"])):
+                return cls(folder, values["name"], str(values["url"]), str(values["etag"]), str(values["modified"]),
+                           int(values["total"]))
+        except (ValueError, TypeError, KeyError, OverflowError):
+            pass
+        return cls()
 
     def dump(self):
         return json.dumps(asdict(self))
@@ -237,19 +251,41 @@ class DownloadManager:
                 bus.emit("downloads-changed")
                 bus.emit("episodes-changed", {job.episode_id})
 
-    def _target_name(self, folder_fd, episode, mime):
-        """A free name in the podcast's (open) folder for the finished download."""
+    def _target_name(self, episode, mime):
+        """What the finished download is called if that name is free."""
         url_name = unquote(os.path.basename(urlsplit(episode.media_url).path))
         ext = os.path.splitext(url_name)[1].lower()
         if ext not in KNOWN_EXT:
             ext = MIME_EXT.get((mime or episode.media_type or "").split(";")[0].strip().lower(), ".mp3")
-        base = safe_filename(episode.title or os.path.splitext(url_name)[0] or f"episode-{episode.id}", 100)
-        name = f"{base}{ext}"
-        counter = 2
-        while name_taken(folder_fd, name):
-            name = f"{base} ({counter}){ext}"
-            counter += 1
-        return name
+        return safe_filename(episode.title or os.path.splitext(url_name)[0] or f"episode-{episode.id}", 100) + ext
+
+    def _noted(self, episode_id):
+        return Partial.load(self.library.db.get_here("part", episode_id))
+
+    def _drop(self, episode_id, folder_fd, part, handle):
+        """Deletes the .part file that is open as `handle`, if the name is still that file's, and then its note."""
+        with contextlib.suppress(OSError):
+            if is_same_file(folder_fd, part, handle):
+                os.unlink(part, dir_fd=folder_fd)
+        with self.library.db.tx():
+            if self._noted(episode_id).name == part:
+                self.library.db.forget_here("part", episode_id)
+
+    def _begin(self, episode_id, folder, folder_fd):
+        """A new .part file, noted as this episode's: (name, file). The app and the background refresh can begin the
+        same download at the same moment; the first to note its file goes on, for the other it is BlockingIOError."""
+        part, handle = create_partial(folder_fd)
+        try:
+            with self.library.db.tx():
+                if self._noted(episode_id).name:
+                    raise BlockingIOError(errno.EWOULDBLOCK, os.strerror(errno.EWOULDBLOCK), part)
+                self.library.db.set_here("part", episode_id, Partial(folder, part).dump())
+        except BaseException:
+            handle.close()
+            with contextlib.suppress(OSError):
+                os.unlink(part, dir_fd=folder_fd)
+            raise
+        return part, handle
 
     def _download(self, job):
         episode = self.library.db.get_episode(job.episode_id, full=False)
@@ -258,39 +294,36 @@ class DownloadManager:
         feed = self.library.db.get_feed(episode.feed_id)
         if feed is None:
             return
-        folder = self.library.feed_folder(feed)
-        part = partial_name(episode.id)
-        try:
-            folder_fd = open_podcast_folder(folder.name, create=True, root=folder.parent)
-        except OSError as error:
-            reason, detail = http.describe_error(error)
-            if error.errno in (errno.ENOTDIR, errno.ELOOP):
-                reason = _("“{folder}” in the download folder is a link or a file, not a folder, so omaPOD does "
-                           "not download into it.").format(folder=folder.name)
-            self.library.download_failed(episode.id, reason, detail, job.manual)
-            return
-        try:
+        with contextlib.ExitStack() as files:
             try:
-                handle = open_partial(folder_fd, part)
+                # Not inside a transaction: a folder on a server that is out of reach can take minutes to answer, and
+                # everything the app saves meanwhile would wait with it.
+                partial = self._noted(episode.id)
+                # The folder is the one the download began in, even after a change of title.
+                folder = downloads_dir() / partial.folder if partial.name else self.library.feed_folder(feed)
+                folder_fd = open_podcast_folder(folder.name, create=True, root=folder.parent)
+                files.callback(os.close, folder_fd)
+                if partial.name:
+                    part, handle = partial.name, open_partial(folder_fd, partial.name)
+                else:
+                    part, handle = self._begin(episode.id, folder.name, folder_fd)
+                files.enter_context(handle)
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return  # the other process is downloading it right now
             except OSError as error:
-                self.library.download_failed(episode.id, *http.describe_error(error), job.manual)
+                reason, detail = http.describe_error(error)
+                if error.errno in (errno.ENOTDIR, errno.ELOOP):
+                    reason = _("“{folder}” in the download folder is a link or a file, not a folder, so omaPOD does "
+                               "not download into it.").format(folder=folder.name)
+                self.library.download_failed(episode.id, reason, detail, job.manual)
                 return
-            with handle:
-                # Locked while it is written: the background refresh and the app must never write one file at
-                # once.
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return  # the other process is downloading it right now
-                try:
-                    self._fetch(job, episode, feed, folder, folder_fd, part, handle)
-                finally:
-                    # Nothing arrived: no empty file stays behind (if the name is still this file's).
-                    with contextlib.suppress(OSError):
-                        if not os.fstat(handle.fileno()).st_size and is_same_file(folder_fd, part, handle):
-                            os.unlink(part, dir_fd=folder_fd)
-        finally:
-            os.close(folder_fd)
+            try:
+                self._fetch(job, episode, feed, folder, folder_fd, part, handle)
+            finally:
+                with contextlib.suppress(OSError):
+                    if not os.fstat(handle.fileno()).st_size:  # no empty file stays behind
+                        self._drop(episode.id, folder_fd, part, handle)
 
     def _fetch(self, job, episode, feed, folder, folder_fd, part, handle):
         """Downloads into `handle`, the open .part file named `part` in the open folder `folder_fd` (`folder` is
@@ -304,10 +337,7 @@ class DownloadManager:
         (at most once: nothing is there then)."""
 
         def discard():
-            self.library.db.forget_here("part", episode.id)
-            with contextlib.suppress(OSError):
-                if is_same_file(folder_fd, part, handle):
-                    os.unlink(part, dir_fd=folder_fd)
+            self._drop(episode.id, folder_fd, part, handle)
 
         def fail(reason, detail):
             self.library.download_failed(episode.id, reason, detail, job.manual)
@@ -315,7 +345,9 @@ class DownloadManager:
 
         lost = _("The server connection was lost before completing the download")
         not_media = _("File type error"), _("The server sent a web page instead of the episode.")
-        known = Partial.load(self.library.db.get_here("part", episode.id))
+        known = self._noted(episode.id)
+        if known.name != part:
+            return False  # the other process finished it before the lock was free, or its podcast has just gone
         if known.url != episode.media_url:
             handle.truncate(0)  # the start of some other file, or of one that nothing is known about
         offset = os.fstat(handle.fileno()).st_size
@@ -345,7 +377,7 @@ class DownloadManager:
             length = _content_length(response)
             begins, whole = _content_range(response) if response.status == 206 else (0, 0)
             if response.status == 206:
-                now = Partial.of(episode.media_url, response, whole)
+                now = known.start_of(episode.media_url, response, whole)
                 if begins != offset or (offset and not known.continues(now)):
                     return bool(offset) or fail(_("HTTP data error"), f"a part nobody asked for, from byte {begins}")
             else:
@@ -367,7 +399,7 @@ class DownloadManager:
             handle.seek(offset)
             if not offset:
                 self.library.db.set_here("part", episode.id,
-                                         Partial.of(episode.media_url, response, complete).dump())
+                                         known.start_of(episode.media_url, response, complete).dump())
             slow_since, slow_from = time.monotonic(), offset
             while True:
                 if job.cancelled:
@@ -419,9 +451,12 @@ class DownloadManager:
             discard()
             return fail(*not_media) if job.received else fail(
                 _("The server sent an empty file instead of the episode."), "0 bytes")
-        name = self._target_name(folder_fd, episode, mime)
         try:
-            os.replace(part, name, src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+            target = self._target_name(episode, mime)
+            if not is_same_file(folder_fd, part, handle):
+                discard()
+                return fail(lost, "the unfinished download is gone")
+            name = move_into(folder_fd, part, folder_fd, target)
         except OSError as error:
             discard()
             return fail(*http.describe_error(error))

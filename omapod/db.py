@@ -795,22 +795,35 @@ class Database:
     def find_episode_for_sync(self, guid, media_url, podcast_url=None):
         """The episode another device's action means. AntennaPod matches by guid, then by media URL, but plenty
         of podcasts use guids like "1" or "episode-1": a guid counts together with its podcast's address, then
-        the media URL decides, and a guid alone only when no other episode has it."""
+        the media URL decides, and a guid alone only when no other episode has it. When several podcasts have
+        the file, a subscribed one comes first. Some podcasts have the latest episode always at the same media URL:
+        without a guid that is the most recent one, and with a guid not known here it is none of them."""
         guid = guid.strip() if isinstance(guid, str) and guid.strip() != "null" else ""
-        order = " ORDER BY f.state = 1 DESC LIMIT 1"
-        if guid and podcast_url:
-            row = self.query_one(SELECT_EPISODES + " WHERE e.guid = ? AND f.url = ?" + order, (guid, podcast_url))
-            if row:
-                return Episode.from_row(row)
+
+        def identified(where, *values):
+            """The only episode with that guid. One that is just the address of the file says no more than the address,
+            until the file moves and the guid stays."""
+            rows = self.query(SELECT_EPISODES + where + " LIMIT 2", values)
+            return rows[0] if len(rows) == 1 and not guid == media_url == rows[0]["media_url"] else None
+
+        row = identified(" WHERE e.guid = ? AND f.url = ?", guid, podcast_url) if guid and podcast_url else None
+        if row:
+            return Episode.from_row(row)
         if media_url:
-            row = self.query_one(SELECT_EPISODES + " WHERE e.media_url = ?" + order, (media_url,))
-            if row:
-                return Episode.from_row(row)
-        if guid:
-            rows = self.query(SELECT_EPISODES + " WHERE e.guid = ? LIMIT 2", (guid,))
-            if len(rows) == 1:
+            own = "" if guid == media_url else guid
+            rows = self.query(SELECT_EPISODES + " WHERE e.media_url = ? ORDER BY f.url = ? DESC, e.guid = ? DESC, "
+                              "f.state = 1 DESC, e.pub_date DESC LIMIT 2", (media_url, podcast_url or "", own or None))
+            reused = len(rows) > 1 and self.query_one("SELECT 1 FROM episodes WHERE media_url = ? GROUP BY feed_id "
+                                                      "HAVING COUNT(*) > 1 LIMIT 1", (media_url,))
+            if rows and not reused:
                 return Episode.from_row(rows[0])
-        return None
+            if reused:
+                first, second = rows
+                latest = first["feed_id"] != second["feed_id"] or first["pub_date"] > second["pub_date"]
+                if first["guid"] == own if own else latest:
+                    return Episode.from_row(first)
+        row = identified(" WHERE e.guid = ?", guid) if guid else None
+        return Episode.from_row(row) if row else None
 
     def search_episodes(self, text, feed_id=None, limit=200):
         extra, params = _containing(text, ("e.title", "e.description", "f.title", "f.custom_title", "f.author"))

@@ -11,6 +11,7 @@ import copy
 import errno
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -729,42 +730,65 @@ def remove_download(path):
         return True
 
 
-def name_taken(folder_fd, name):
-    """Whether anything has this name in the open folder, a link that leads nowhere included."""
-    try:
-        os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    return True
+_PARTIAL = re.compile(r"\.omapod-[0-9a-f]{16}\.part")
 
 
-def partial_name(episode_id):
-    """What a download is called until it is complete, in its podcast's folder."""
-    return f".{int(episode_id)}.part"
+def create_partial(folder_fd):
+    """Claim a random name exclusively before the library notes it. Another library can have the same podcast
+    and episode number, and even a random name could already belong to it. Who may read a download is up to the
+    umask, as for any other file: the folder can be one that a media server reads."""
+    name, fd = _new_file(folder_fd, 0o666, suffix=".part")
+    return name, os.fdopen(fd, "wb")
 
 
-def remove_partials(podcast, episode_ids):
-    """Deletes what unfinished downloads of these episodes left in a podcast's folder (open_podcast_folder)."""
-    try:
-        folder_fd = open_podcast_folder(podcast)
-    except OSError:
+def is_partial_name(name):
+    return bool(_PARTIAL.fullmatch(name))
+
+
+def remove_partial(podcast, name):
+    """Deletes an unfinished download the library noted as its own: `name` in the podcast's folder."""
+    if not is_partial_name(name):
         return
-    try:
-        for episode_id in episode_ids:
-            with contextlib.suppress(OSError):
-                os.unlink(partial_name(episode_id), dir_fd=folder_fd)
-    finally:
-        os.close(folder_fd)
+    with contextlib.suppress(OSError):  # not there any more, or out of reach
+        folder_fd = open_podcast_folder(podcast)
+        try:
+            os.unlink(name, dir_fd=folder_fd)
+        finally:
+            os.close(folder_fd)
+
+
+def remove_old_partial(podcast, episode_id):
+    """Up to 0.1.8 an unfinished download was called .<episode id>.part, and nothing goes on with those any more.
+    Deletes the one of this episode, which the library noted as begun, from omaPOD's own download folder. In a folder
+    the user chose it stays: a file of that name could be another library's, whose episode has the same number."""
+    import fcntl
+
+    if not own_downloads_dir():
+        return
+    name = f".{int(episode_id)}.part"
+    with contextlib.suppress(OSError):  # not there, a link, or out of reach
+        folder_fd = open_podcast_folder(podcast, root=paths.default_downloads)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder_fd)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    return
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # not while an older omaPOD writes it
+                os.unlink(name, dir_fd=folder_fd)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(folder_fd)
 
 
 def open_partial(folder_fd, name):
-    """The file a download is written to until it is complete (<podcast's folder>/.<episode>.part), opened for
-    reading and writing bytes; created if it is not there, kept if it is (the download resumes).
+    """Reopens an unfinished download the library noted. If the file is gone, the download starts over.
 
-    Its name can be guessed, so somebody else could have put something there first. It is opened without
-    following a link and has to be a plain file with this one name. Anything else (a link, a pipe, a second name
-    of another file, a file omaPOD may not write) is not written to; it loses the name, which is omaPOD's, and a
-    new file takes it."""
+    Whoever can write the folder sees the name once the file is there, and could have put something else under it
+    since. It is opened without following a link and has to be a plain file with this one name. Anything else (a
+    link, a pipe, a second name of another file, a file omaPOD may not write) is not written to; it loses the
+    name, which is omaPOD's, and a new file takes it."""
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
         fd = os.open(name, flags, 0o666, dir_fd=folder_fd)
@@ -789,24 +813,32 @@ def is_same_file(folder_fd, name, handle):
     return (there.st_dev, there.st_ino) == (ours.st_dev, ours.st_ino)
 
 
-def move_into(source_fd, name, target_fd):
-    """Moves the file `name` from one open folder into another and returns the name it has there: its own, or
+# What link() answers on a file system without hard links (exFAT, some network folders).
+_NO_LINKS = (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS)
+
+
+def move_into(source_fd, name, target_fd, target_name=None):
+    """Moves a file or gives a completed download its final name. Returns the name it got: the requested one, or
     "name (2).ext" and so on when that is taken. It never replaces what is there and never follows a link: the
     move is a second name for the file in the new folder (which fails if the name is taken, whatever has it) and
-    the loss of the old one. Across file systems, and on those without such second names, the content is copied
-    into a file created anew (O_EXCL). Only regular files move."""
+    the loss of the old one. On a file system without such second names it is renamed (_rename_into). Into another
+    file system, the content is copied into a file created anew (O_EXCL). Only regular files move."""
     if not stat.S_ISREG(os.stat(name, dir_fd=source_fd, follow_symlinks=False).st_mode):
         raise OSError(errno.EINVAL, os.strerror(errno.EINVAL), name)
-    stem, suffix = os.path.splitext(name)
+    target_name = target_name or name
+    stem, suffix = os.path.splitext(target_name)
     for counter in range(1, 10000):
-        new_name = name if counter == 1 else f"{stem} ({counter}){suffix}"
+        new_name = target_name if counter == 1 else f"{stem} ({counter}){suffix}"
         try:
             try:
                 os.link(name, new_name, src_dir_fd=source_fd, dst_dir_fd=target_fd, follow_symlinks=False)
             except FileExistsError:
                 continue
-            except OSError:  # another file system, or one without hard links
-                _copy_into(source_fd, name, target_fd, new_name)
+            except OSError as error:
+                if error.errno in _NO_LINKS:
+                    _rename_into(source_fd, name, target_fd, new_name)
+                    return new_name
+                _copy_into(source_fd, name, target_fd, new_name)  # another file system
         except FileExistsError:
             continue
         try:
@@ -817,6 +849,18 @@ def move_into(source_fd, name, target_fd):
             raise
         return new_name
     raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), name)
+
+
+def _rename_into(source_fd, name, target_fd, new_name):
+    """A rename replaces whatever has the new name. So an empty file created anew (O_EXCL) takes that name first,
+    and only this one is replaced."""
+    os.close(os.open(new_name, _NEW_FILE, 0o600, dir_fd=target_fd))
+    try:
+        os.replace(name, new_name, src_dir_fd=source_fd, dst_dir_fd=target_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(new_name, dir_fd=target_fd)
+        raise
 
 
 def _copy_into(source_fd, name, target_fd, new_name):

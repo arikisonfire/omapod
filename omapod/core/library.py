@@ -20,7 +20,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from ..config import (SHARED_SYNC_RESET, chosen_folder, move_into, open_podcast_folder, opened_download,
-                      others_can_change, owns_file, remove_download, remove_partials, trust_folder, trusted_folders)
+                      others_can_change, owns_file, remove_download, remove_old_partial, remove_partial, trust_folder,
+                      trusted_folders)
 from ..events import bus
 from ..feeds import chapters as chapter_utils
 from ..feeds.parser import MAX_ITEMS, FeedParseError, NotAFeedError, parse_feed
@@ -28,6 +29,7 @@ from ..i18n import _, ngettext
 from ..models import (ACTION_GLOBAL, ACTION_INBOX, ACTION_NOTHING, ACTION_QUEUE, AUDIO_EXTENSIONS, FEED_ARCHIVED,
                       FEED_PREVIEW, FEED_SUBSCRIBED, LOCAL_PREFIX, NEW, PLAYED, UNPLAYED, VIDEO_EXTENSIONS)
 from ..net import http
+from ..net.downloads import Partial
 from ..util import (clamp_ms, feed_address, now_ms, now_s, plain_address, split_login, sync_address,
                     sync_feed_address)
 
@@ -53,37 +55,68 @@ def _norm_title(title):
     return re.sub(r"\W+", " ", (title or "").casefold()).strip()
 
 
-def _day(ts):
-    """The calendar day of a time here; None for one that no calendar has (an imported library's)."""
-    try:
-        return time.localtime(ts)[:3]
-    except (OverflowError, OSError, ValueError):
-        return None
+def _once(pairs):
+    """{key: value} of the pairs whose key no other one has."""
+    values, times = {}, Counter()
+    for key, value in pairs:
+        values[key] = value
+        times[key] += 1
+    return {key: value for key, value in values.items() if times[key] == 1}
 
 
-def _looks_the_same(item, row, common_title):
-    """Whether an item with an identifier and a file address nobody has seen is a saved episode of the same title that
-    the host has given new ones: published the same day, about as long, sound or video like it (AntennaPod's
-    FeedItemDuplicateGuesser). A title that several episodes have ("News") says little about which one it is: for
-    those the time of publication has to be the same. Taking a new episode for an old one loses it, the other way
-    round one shows up twice."""
-    if not item.pub_date or not row["pub_date"]:
-        return False
-    if common_title:
-        if abs(item.pub_date - row["pub_date"]) >= 60:
-            return False
-    elif _day(item.pub_date) is None or _day(item.pub_date) != _day(row["pub_date"]):
-        return False
+def _other_guid(item, row):
+    """Whether both have an identifier, and not the same one. The address of the file is none, though many feeds give
+    it as one."""
+    return item.guid not in ("", item.media_url, row["guid"]) and row["guid"] not in ("", row["media_url"])
+
+
+def _exact(at):
+    """Whether a time says more than the day. A date without a time is midnight in some time zone, and those are whole
+    quarters of an hour apart."""
+    return at % 900 != 0
+
+
+def _other_release(item, row, known_guids):
+    """Some podcasts use one address for successive editions. A change of identifier can be a correction only
+    when the address and a precise time still agree and no other identifiers have survived. Without identifiers,
+    the time alone is not enough to tell editions apart: some feeds give the time of the request."""
+    same_time = item.pub_date == row["pub_date"] and _exact(item.pub_date)
+    if _other_guid(item, row):
+        return known_guids or not same_time
+    return not same_time and _norm_title(item.title) != _norm_title(row["title"])
+
+
+def _only_guid_changed(item, row):
+    """Whether an item at the address of a saved episode has its title and time as well, but another identifier."""
+    return bool(item.pub_date) and item.pub_date == row["pub_date"] and _other_guid(item, row) \
+        and _norm_title(item.title) == _norm_title(row["title"])
+
+
+def _other_recording(item, row):
+    """Sound in place of video or the other way round, or a length that other advertisements do not explain."""
     if item.duration and row["duration"] and abs(item.duration - row["duration"]) >= 10 * 60 * 1000:
-        return False
-    kinds = {(kind or "").partition("/")[0].lower() for kind in (item.media_type, row["media_type"])} - {""}
-    return len(kinds) < 2
+        return True
+    return len({(kind or "").partition("/")[0].lower() for kind in (item.media_type, row["media_type"])} - {""}) > 1
 
 
 def saved_episodes(items, rows):
-    """Which saved episode each item of a feed is: {place in items: row}. First by the identifier, then by the
-    address of the file, then by its looks (_looks_the_same). A saved episode belongs to one item at most: another
-    one that resembles it is an episode of its own."""
+    """Which saved episode each item of a feed is: {place in items: row}. A saved episode belongs to one item at most.
+
+    It takes over the identifier and address of that item, and keeps what was heard of it and its downloaded file.
+    So being alike is not enough, as two bulletins of one day are: a new episode taken for an old one is lost, while
+    an old one that is not recognized only shows up twice. What counts, in this order:
+    - a unique identifier. One that is just the address of the file says no more than the address, until the file
+      moves and the identifier stays;
+    - a unique file address, unless it is another episode's by now (_other_release). When several episodes of
+      different days still have their address, title and time, the podcast has only changed the identifiers;
+    - unless the identifiers are others: title, time and address up to the "?" together. Some hosts put a token
+      behind it that changes with every request. When the time is no more than a day, the size of the file has to be
+      the same as well;
+    - when not one identifier or address in the feed is known any more, the podcast may have moved to a host that gave
+      all its episodes new ones. Look for several matching titles and times, not just a run of dates with the same
+      title: a podcast may have a morning and an evening edition every day. The same goes for the episodes that have
+      no identifier but their address, when none of them is there any more: some podcasts have real ones only for
+      the recent episodes."""
     found, taken = {}, set()
 
     def pair(place, row):
@@ -91,24 +124,50 @@ def saved_episodes(items, rows):
             found[place] = row
             taken.add(row["id"])
 
-    by_guid = {row["guid"]: row for row in rows if row["guid"]}
+    def alike(key):
+        """(place, row) of the items and saved episodes left that have the same key(…), and share it with no other."""
+        listed = _once((key(item.title, item.pub_date, item.media_url), place) for place, item in enumerate(items)
+                       if place not in found and item.pub_date and _norm_title(item.title))
+        saved = _once((key(row["title"], row["pub_date"], row["media_url"]), row) for row in rows
+                      if row["id"] not in taken)
+        return [(place, saved[value]) for value, place in listed.items() if value in saved]
+
+    by_guid = _once((row["guid"], row) for row in rows if row["guid"])
     for place, item in enumerate(items):
-        pair(place, by_guid.get(item.guid))
-    by_media = {row["media_url"]: row for row in rows if row["media_url"]}
-    for place, item in enumerate(items):
-        if place not in found:
-            pair(place, by_media.get(item.media_url))
-    by_title = {}
-    for row in rows:
-        by_title.setdefault(_norm_title(row["title"]), []).append(row)
-    times_listed = Counter(_norm_title(item.title) for item in items)
-    for place, item in enumerate(items):
-        title = _norm_title(item.title)
-        if place in found or not title:
-            continue
-        alike = by_title.get(title, [])
-        common = len(alike) > 1 or times_listed[title] > 1
-        pair(place, next((row for row in alike if row["id"] not in taken and _looks_the_same(item, row, common)), None))
+        row = by_guid.get(item.guid)
+        if row is not None and not item.guid == item.media_url == row["media_url"]:
+            pair(place, row)
+    known_guids = bool(found)
+    by_media = _once((row["media_url"], row) for row in rows if row["media_url"])
+    left = [(place, item, by_media[item.media_url]) for place, item in enumerate(items)
+            if place not in found and item.media_url in by_media and by_media[item.media_url]["id"] not in taken]
+    renamed = len({item.pub_date for _, item, row in left if _only_guid_changed(item, row)}) > 1
+    for place, item, row in left:
+        if not _other_release(item, row, known_guids) or renamed and _only_guid_changed(item, row):
+            pair(place, row)
+    if len(found) == len(items):
+        return found
+
+    def have_moved(episodes):
+        """Whether not one of them is listed under its identifier or address any more."""
+        addresses = {row["media_url"] for row in episodes if row["media_url"]}
+        return not taken & {row["id"] for row in episodes} and not any(item.media_url in addresses for item in items)
+
+    unnamed = [row for row in rows if row["guid"] in ("", row["media_url"])]
+    moved = {row["id"] for group in (rows, unnamed) if have_moved(group) for row in group}
+    for place, row in alike(lambda title, at, address: (_norm_title(title), at, address.partition("?")[0])):
+        item = items[place]
+        if not _other_guid(item, row) and (item.media_url == row["media_url"] or _exact(item.pub_date)
+                                           or 0 < item.media_size == row["media_size"]):
+            pair(place, row)
+    if moved:
+        candidates = [(place, row) for place, row in alike(lambda title, at, _address: (_norm_title(title), at))
+                      if row["id"] in moved and not _other_recording(items[place], row)]
+        times = {row["pub_date"] for _, row in candidates}
+        titles = {_norm_title(row["title"]) for _, row in candidates}
+        if len(times) > 1 and (len(titles) > 1 or sum(map(_exact, times)) > 1):
+            for place, row in candidates:
+                pair(place, row)
     return found
 
 
@@ -362,8 +421,8 @@ class Library:
                         self._remove_file(episode)
                     except OSError as error:
                         bus.emit("message", str(error), "error")
+                self._discard_partials([episode.id for episode in episodes])
                 folder = self.feed_folder(feed)
-                self._discard_partials(folder.name, [episode.id for episode in episodes])
                 try:
                     if folder.exists() and not any(folder.iterdir()):
                         folder.rmdir()
@@ -402,6 +461,21 @@ class Library:
                 (feed.id,), 0)
             if not in_use:
                 self.db.delete_feed(feed.id)
+
+    def cleanup_partials(self):
+        """Deletes the unfinished downloads nothing will go on with: those of episodes that are gone, and those older
+        versions began (config.remove_old_partial). Runs before the first download, which notes a new one."""
+        noted = {episode_id: Partial.load(self.db.get_here("part", episode_id)) for episode_id in
+                 self.db.here_ids("part")}
+        episodes = {episode.id: episode for episode in self.db.get_episodes_by_ids(list(noted))}
+        for episode in episodes.values():
+            partial = noted[episode.id]
+            if not partial.name and partial.url and partial.url == episode.media_url:
+                feed = self.db.get_feed(episode.feed_id)
+                if feed is not None and not feed.is_local:
+                    remove_old_partial(self.feed_folder(feed).name, episode.id)
+        self._discard_partials([episode_id for episode_id, partial in noted.items()
+                                if not partial.name or episode_id not in episodes])
 
     # ------------------------------------------------------------ refresh
 
@@ -571,8 +645,8 @@ class Library:
                 if item.guid and item.guid != existing["guid"]:
                     updates["guid"] = item.guid
                 if item.media_url and item.media_url != existing["media_url"]:
+                    updates["media_url"] = item.media_url
                     if not existing["file_path"]:
-                        updates["media_url"] = item.media_url
                         updates["media_type"] = item.media_type
                         updates["media_size"] = item.media_size
                     if not existing["media_url"]:
@@ -1152,10 +1226,14 @@ class Library:
         self.db.update_episode(episode_id, auto_download=0)
         bus.emit("episodes-changed", {episode_id})
 
-    def _discard_partials(self, podcast, ids):
-        """Deletes what arrived of unfinished downloads of these episodes, in the folder of their podcast."""
-        remove_partials(podcast, ids)
+    def _discard_partials(self, ids):
+        """Deletes what arrived of unfinished downloads of these episodes: the files this library noted when it began
+        them, and no others. In a shared download folder there can be some of other libraries, for podcasts and
+        episodes that have the same titles and numbers there."""
         for episode_id in set(ids) & set(self.db.here_ids("part")):
+            partial = Partial.load(self.db.get_here("part", episode_id))
+            if partial.name:
+                remove_partial(partial.folder, partial.name)
             self.db.forget_here("part", episode_id)
 
     def download_finished(self, episode_id, path, size, manual=True):
@@ -1472,10 +1550,8 @@ class Library:
                         os.close(target_fd)
             self.db.update_episode(episode.id, file_path=str(new_dir / podcast / new_name))
             moved += 1
-        for episode in self.db.get_episodes_by_ids(self.db.here_ids("part")):
-            # The start of a download is not worth moving; it begins anew in the new folder.
-            feed = self.db.get_feed(episode.feed_id)
-            self._discard_partials(self.feed_folder(feed).name, [episode.id])
+        # The start of a download is not worth moving; it begins anew in the new folder.
+        self._discard_partials(self.db.here_ids("part"))
         self.settings.set("downloads_dir", str(new_dir))
         bus.emit("downloads-changed")
         if stayed:

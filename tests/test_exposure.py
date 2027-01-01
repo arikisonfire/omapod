@@ -440,7 +440,8 @@ class SlowServers(Servers):
         self.assertFalse(entry["success"])
         self.assertIn("less than", entry["detail"])
         folder = self.library.feed_folder(self.db.get_feed(feed_id))
-        self.assertEqual([p.name for p in folder.iterdir()], [f".{episode_id}.part"])  # kept, to go on later
+        noted = downloads.Partial.load(self.db.get_here("part", episode_id))
+        self.assertEqual([p.name for p in folder.iterdir()], [noted.name])  # kept, to go on later
 
 
 class Playback(Servers):

@@ -129,6 +129,7 @@ class OmaPodApp(Adw.Application):
         self.db = Database(paths.db)
         self.library = Library(self.db, self.settings)
         self.library.forget_unused_folders()  # after a database import, too (see __main__._apply_pending_import)
+        self.library.cleanup_partials()
         self.images = ImageCache(paths.images)
         self.textures = TextureCache(self.images)
         self.downloads = DownloadManager(self.library, self.settings)

@@ -67,6 +67,7 @@ def _swap_in(pending):
                 handle.truncate()
                 with open(paths.db, "rb") as source:
                     shutil.copyfileobj(source, handle)
+        _discard_unfinished(paths.db)
     for suffix in ("-wal", "-shm"):
         try:
             os.unlink(str(paths.db) + suffix)
@@ -78,6 +79,21 @@ def _swap_in(pending):
     from .config import SHARED_SYNC_RESET, settings
 
     settings().update(SHARED_SYNC_RESET)
+
+
+def _discard_unfinished(database):
+    """Deletes what arrived of unfinished downloads of the library that is replaced: no other one knows of them."""
+    import contextlib
+    import sqlite3
+
+    from .config import remove_partial
+    from .net.downloads import Partial
+
+    with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(database)) as library:
+        for (note,) in library.execute("SELECT value FROM meta WHERE key GLOB 'here:part:*'").fetchall():
+            partial = Partial.load(note)
+            if partial.name:
+                remove_partial(partial.folder, partial.name)
 
 
 def _ctl_payload(command, value):
@@ -156,6 +172,7 @@ def _headless_refresh():
     db = Database(paths.db)
     library = Library(db, store)
     library.forget_unused_folders()
+    library.cleanup_partials()
     downloads = DownloadManager(library, store)
     library.downloads = downloads
     downloads.start()

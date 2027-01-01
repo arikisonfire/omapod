@@ -1,6 +1,7 @@
-"""Bugs found in the reviews before 0.1.6 and 0.1.7, a test for each; what must not change along with them has one,
-too."""
+"""Bugs found in the reviews before 0.1.6, 0.1.7 and 0.1.9, a test for each; what must not change along with them has
+one, too."""
 
+import errno
 import gzip
 import json
 import os
@@ -12,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from tests.test_library import FIX, make_env
+from tests.test_library import FIX, make_env, new_partial_name
 
 DAY = 86400
 FEED = {"Content-Type": "application/rss+xml"}
@@ -63,11 +64,11 @@ def http_date(ts):
     return time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(ts))
 
 
-def item(guid="", url="", title="Episode", at=1_760_000_000, duration=""):
+def item(guid="", url="", title="Episode", at=1_760_000_000, duration="", size=20000):
     return ("<item>" + f"<title>{title}</title>" + (f'<guid isPermaLink="false">{guid}</guid>' if guid else "")
             + (f"<pubDate>{http_date(at)}</pubDate>" if at else "")
             + (f"<itunes:duration>{duration}</itunes:duration>" if duration else "")
-            + (f'<enclosure url="{url}" length="20000" type="audio/mpeg"/>' if url else "") + "</item>")
+            + (f'<enclosure url="{url}" length="{size}" type="audio/mpeg"/>' if url else "") + "</item>")
 
 
 def rss(*items, title="Cast"):
@@ -163,6 +164,233 @@ class EpisodesOfAFeed(WithLibrary):
         self.assertEqual((result.new_ids, len(episodes), all(e.is_played for e in episodes)), ([], 3, True))
         self.assertEqual({e.guid for e in episodes}, {"new-0", "new-1", "new-2"})
         self.assertTrue(all("/new/" in e.media_url for e in episodes))
+
+    def heard(self, *saved):
+        """A podcast with these items, each of them heard in part and downloaded: (its number, what is noted)."""
+        feed_id = self.subscribe(*saved)
+        for episode in self.db.get_episodes(feed_id=feed_id):
+            self.db.update_episode(episode.id, state=0, position=60_000, file_path=f"/downloads/{episode.id}.mp3",
+                                   downloaded_at=1)
+        return feed_id, self.noted(feed_id)
+
+    def noted(self, feed_id):
+        return {e.id: (e.guid, e.media_url, e.title, e.pub_date, e.position, e.file_path)
+                for e in self.db.get_episodes(feed_id=feed_id)}
+
+    def test_a_new_episode_does_not_take_the_place_of_one_like_it(self):
+        """Marketplace review of 0.1.8: two editions of one day with one title, about as long as each other, were
+        taken for one when the feed listed only the later. It got the identifier of the later, but kept the file and
+        what had been heard of the earlier one, and nothing new was announced."""
+        url, at, midnight = self.web.base, 1_760_000_000, 1_760_054_400
+        for name, saved, listed in (
+                ("hours later", [item("am", url + "/am.mp3", "News", at, "5:00")],
+                 [item("pm", url + "/pm.mp3", "News", at + 4 * 3600, "7:00")]),
+                ("minutes later", [item("am", url + "/am.mp3", "News", at)],
+                 [item("pm", url + "/pm.mp3", "News", at + 50)]),
+                ("the day is all that is known", [item("am", url + "/am.mp3", "News", midnight, "5:00")],
+                 [item("pm", url + "/pm.mp3", "News", midnight, "5:00")]),
+                ("no identifiers", [item("", url + "/am.mp3", "News", midnight, "5:00")],
+                 [item("", url + "/pm.mp3", "News", midnight, "5:00")]),
+                ("an episode next to it is known",
+                 [item("one", url + "/1.mp3", "One", at - DAY), item("am", url + "/am.mp3", "News", at)],
+                 [item("one", url + "/1.mp3", "One", at - DAY), item("pm", url + "/pm.mp3", "News", at)]),
+                ("one address after the other", [item("am", url + "/get?id=1", "News", at)],
+                 [item("pm", url + "/get?id=2", "News", at)])):
+            with self.subTest(name):
+                feed_id, before = self.heard(*saved)
+                result = self.refresh(feed_id, *listed)
+                after = self.noted(feed_id)
+                self.assertEqual(len(result.new_ids), 1)
+                self.assertEqual({key: after[key] for key in before}, before)
+                new = self.db.get_episode(result.new_ids[0])
+                self.assertEqual((new.is_new, new.position, new.file_path), (True, 0, ""))
+                self.library.unsubscribe([feed_id])
+
+    def test_the_latest_episode_always_at_one_address(self):
+        """latest.mp3: the news of nine o'clock were the ones of eight o'clock with another title, and already heard."""
+        latest, at = self.web.base + "/latest.mp3", 1_760_000_000
+        for name, saved, listed in (
+                ("identifiers", item("8", latest, "News", at), item("9", latest, "News", at + 3600)),
+                ("titles", item("", latest, "News at 8", at), item("", latest, "News at 9", at + 3600)),
+                ("both", item("8", latest, "News at 8", at), item("9", latest, "News at 9", at + 3600)),
+                ("no times", item("8", latest, "News at 8", 0), item("9", latest, "News at 9", 0))):
+            with self.subTest(name):
+                feed_id, before = self.heard(saved)
+                result = self.refresh(feed_id, listed)
+                after = self.noted(feed_id)
+                self.assertEqual((len(result.new_ids), {key: after[key] for key in before}), (1, before))
+                self.assertEqual(self.refresh(feed_id, listed).new_ids, [])  # and it stays the one it is
+                self.library.unsubscribe([feed_id])
+
+    def test_an_address_reused_for_another_edition_is_not_an_identifier(self):
+        latest, day = self.web.base + "/latest.mp3", 1_760_054_400
+        for name, saved, listed in (
+                ("day only", item("am", latest, "News", day), item("pm", latest, "News", day)),
+                ("different titles", item("am", latest, "Morning", day), item("pm", latest, "Evening", day)),
+                ("older issue", item("pm", latest, "News", day + 100), item("am", latest, "News", day + 50)),
+                ("address as guid", item(latest, latest, "Morning", day), item(latest, latest, "Evening", day + 60))):
+            with self.subTest(name):
+                feed_id, before = self.heard(saved)
+                self.assertEqual(len(self.refresh(feed_id, listed).new_ids), 1)
+                self.assertEqual(self.refresh(feed_id, listed).new_ids, [])
+                self.assertEqual(self.refresh(feed_id, saved).new_ids, [])
+                after = self.noted(feed_id)
+                self.assertEqual({key: after[key] for key in before}, before)
+                self.assertEqual(len(after), 2)
+            self.library.unsubscribe([feed_id])
+
+    def test_daily_editions_do_not_look_like_a_move_just_because_the_dates_agree(self):
+        day = 1_760_054_400
+
+        def editions(kind):
+            return [item(f"{kind}{n}", f"{self.web.base}/{kind}{n}.mp3", "News", day + n * DAY) for n in range(2)]
+
+        feed_id, before = self.heard(*editions("morning"))
+        self.assertEqual(len(self.refresh(feed_id, *editions("evening")).new_ids), 2)
+        after = self.noted(feed_id)
+        self.assertEqual({key: after[key] for key in before}, before)
+
+    def test_a_correction_makes_no_second_episode(self):
+        url, at = self.web.base + "/a.mp3", 1_760_000_000
+        saved = item("a", url, "Epsiode", at)
+        for name, listed in (
+                ("title", item("a", url, "Episode", at)),
+                ("time", item("a", url, "Epsiode", at + 7 * DAY)),
+                ("everything but the identifier", item("a", self.web.base + "/b.mp3", "Episode", at + DAY)),
+                ("identifier", item("b", url, "Epsiode", at)),
+                ("identifier and title", item("b", url, "Episode", at)),
+                ("identifier gone, time of the request", item("", url, "Epsiode", at + 3600))):
+            with self.subTest(name):
+                feed_id, before = self.heard(saved)
+                result = self.refresh(feed_id, listed)
+                after = self.noted(feed_id)
+                self.assertEqual((result.new_ids, list(after)), ([], list(before)))
+                self.assertEqual([v[-2:] for v in after.values()], [v[-2:] for v in before.values()])
+                self.library.unsubscribe([feed_id])
+
+    def test_a_token_that_changes_with_every_request_makes_no_second_episode(self):
+        """Without an identifier, or with the address as one. The size counts when only the day is known."""
+        url, at, midnight = self.web.base + "/a.mp3?token=", 1_760_000_000, 1_760_054_400
+        for name, episodes, saved, listed in (
+                ("time", 1, item("", url + "1", at=at), item("", url + "2", at=at, size=20480)),
+                ("address as identifier", 1, item(url + "1", url + "1", at=at), item(url + "2", url + "2", at=at)),
+                ("day and size", 1, item("", url + "1", at=midnight), item("", url + "2", at=midnight)),
+                ("day", 2, item("", url + "1", at=midnight), item("", url + "2", at=midnight, size=20480)),
+                ("day, no size", 2, item("", url + "1", at=midnight, size=0),
+                 item("", url + "2", at=midnight, size=0))):
+            with self.subTest(name):
+                feed_id, _before = self.heard(saved)
+                self.refresh(feed_id, listed)
+                self.assertEqual(len(self.noted(feed_id)), episodes)
+                self.library.unsubscribe([feed_id])
+
+    def test_a_podcast_that_moved_is_recognized_by_more_than_one_episode(self):
+        """All identifiers and addresses are new. One episode in the place of one like it can be the next one."""
+        url, at = self.web.base, 1_760_000_000
+        old = [item(f"old-{n}", f"{url}/old/{n}.mp3", "News", at + n * DAY, "30:00") for n in range(3)]
+        def moved(n, delay=0, duration=""):
+            return item(f"n-{n}", f"{url}/new/{n}.mp3", "News", at + n * DAY + delay, duration)
+
+        for name, new, known in (
+                ("the whole podcast", [moved(n) for n in range(3)], 3),
+                ("and an episode since", [moved(n) for n in (1, 2, 3)], 2),
+                ("one episode", [moved(2)], 0),
+                ("other times", [moved(n, delay=60) for n in range(3)], 0),
+                ("other lengths", [moved(n, duration="50:00") for n in range(3)], 0)):
+            with self.subTest(name):
+                feed_id, before = self.heard(*old)
+                result = self.refresh(feed_id, *new)
+                self.assertEqual(len(new) - len(result.new_ids), known)
+                self.assertEqual(len(self.noted(feed_id)), len(before) + len(result.new_ids))
+                self.library.unsubscribe([feed_id])
+
+    def test_an_identifier_that_is_the_first_address_of_the_file_stays_one(self):
+        """Feeds that give the address as identifier keep it when the file moves."""
+        first, later = self.web.base + "/a.mp3", self.web.base + "/cdn/a.mp3"
+        feed_id = self.subscribe(item(first, first, "A"))
+        for title in ("A, corrected", "A, corrected again"):
+            with self.subTest(title):
+                self.assertEqual(self.refresh(feed_id, item(first, later, title)).new_ids, [])
+                episode, = self.db.get_episodes(feed_id=feed_id)
+                self.assertEqual((episode.guid, episode.media_url, episode.title), (first, later, title))
+
+    def test_episodes_that_only_have_an_address_are_recognized_when_all_of_them_move(self):
+        """Some podcasts gave the address as identifier for years and have real ones only since. The recent episodes
+        are still known then, which does not mean that the older ones are new."""
+        recent = item("recent", self.web.base + "/recent.mp3", "Recent", 1_761_000_000)
+
+        def older(folder, identifier, *numbers):
+            addresses = {n: f"{self.web.base}/{folder}/{n}.mp3" for n in numbers}
+            return [item(identifier(address), address, f"Part {n}", 1_760_000_000 + n * DAY)
+                    for n, address in addresses.items()]
+
+        address, none, real = (lambda url: url), (lambda url: ""), (lambda url: "id-" + url[-5:])
+        for name, saved, listed, known in (
+                ("address as identifier", older("old", address, 0, 1, 2), older("new", address, 0, 1, 2), 3),
+                ("no identifier", older("old", none, 0, 1, 2), older("new", none, 0, 1, 2), 3),
+                ("real ones from now on", older("old", address, 0, 1, 2), older("new", real, 0, 1, 2), 3),
+                ("one episode", older("old", address, 0, 1, 2), older("new", address, 2), 0),
+                ("one is where it was", older("old", address, 0, 1, 2),
+                 older("old", address, 0) + older("new", address, 1, 2), 1)):
+            with self.subTest(name):
+                feed_id, before = self.heard(recent, *saved)
+                result = self.refresh(feed_id, recent, *listed)
+                self.assertEqual(len(listed) - len(result.new_ids), known)
+                after = self.noted(feed_id)
+                self.assertEqual(len(after), len(before) + len(result.new_ids))
+                self.assertEqual([after[key][2:] for key in before], [before[key][2:] for key in before])
+            self.library.unsubscribe([feed_id])
+
+    def test_a_downloaded_episode_gets_the_new_address_of_its_file_as_well(self):
+        """It kept the old one. Without an identifier the next refresh could not find it there and listed it again,
+        and when its file was gone, the old address was played."""
+        def parts(folder):
+            return [item("", f"{self.web.base}/{folder}/{n}.mp3", f"Part {n}", 1_760_000_000 + n * DAY)
+                    for n in range(3)]
+
+        feed_id = self.subscribe(*parts("old"))
+        downloaded = self.db.get_episodes(feed_id=feed_id)[0].id
+        self.db.update_episode(downloaded, file_path="/downloads/1.mp3", downloaded_at=1, media_type="audio/ogg",
+                               media_size=5)
+        for refresh in ("first", "second"):
+            with self.subTest(refresh):
+                self.assertEqual(self.refresh(feed_id, *parts("new")).new_ids, [])
+                self.assertTrue(all("/new/" in e.media_url for e in self.db.get_episodes(feed_id=feed_id)))
+        episode = self.db.get_episode(downloaded)
+        self.assertEqual((episode.file_path, episode.media_type, episode.media_size),
+                         ("/downloads/1.mp3", "audio/ogg", 5))
+
+    def test_a_podcast_that_gives_its_episodes_new_identifiers_keeps_them(self):
+        """A website that moves to https often changes them all and leaves the files where they are. Most episodes come
+        out on the hour or have no time at all: one of them says too little, several of different days say enough."""
+        midnight = 1_760_054_400
+
+        def episodes(kind, *days):
+            return [item(f"{kind}-{day}", f"{self.web.base}/{day}.mp3", "News", midnight + day * DAY) for day in days]
+
+        for name, listed, known in (
+                ("all of them", episodes("new", 0, 1, 2), 3),
+                ("and an episode since", episodes("new", 1, 2, 3), 2),
+                ("only some of them", episodes("old", 0) + episodes("new", 1, 2), 3),
+                ("one episode", episodes("new", 2), 0)):
+            with self.subTest(name):
+                feed_id, before = self.heard(*episodes("old", 0, 1, 2))
+                result = self.refresh(feed_id, *listed)
+                self.assertEqual(len(listed) - len(result.new_ids), known)
+                after = self.noted(feed_id)
+                self.assertEqual(len(after), len(before) + len(result.new_ids))
+                self.assertEqual([after[key][1:] for key in before], [before[key][1:] for key in before])
+            self.library.unsubscribe([feed_id])
+
+    def test_two_addresses_reused_on_one_day_are_no_change_of_identifiers(self):
+        def editions(kind):
+            return [item(f"{kind}-{name}", f"{self.web.base}/{name}.mp3", name, 1_760_054_400)
+                    for name in ("North", "South")]
+
+        feed_id, before = self.heard(*editions("am"))
+        self.assertEqual(len(self.refresh(feed_id, *editions("pm")).new_ids), 2)
+        after = self.noted(feed_id)
+        self.assertEqual({key: after[key] for key in before}, before)
 
     def test_two_items_that_name_the_same_file(self):
         """Podcasts that put one file ("become a member") into several episodes could not be subscribed at all."""
@@ -501,7 +729,7 @@ class Requests(WithLibrary):
 # ---------------------------------------------------------------- downloads
 
 
-class Downloads(WithLibrary):
+class WithDownloads(WithLibrary):
     def setUp(self):
         super().setUp()
         self.audio = (FIX / "tone.mp3").read_bytes()
@@ -521,6 +749,14 @@ class Downloads(WithLibrary):
 
     def folder(self):
         return Path(self.library.feed_folder(self.db.get_feed_by_url(self.web.base + "/feed")))
+
+    def part(self, episode_id):
+        """The file the unfinished download of an episode is in, as the library noted it."""
+        from omapod.net.downloads import Partial
+
+        noted = Partial.load(self.db.get_here("part", episode_id))
+        self.assertTrue(noted.name, "no unfinished download noted")
+        return self.folder().parent / noted.folder / noted.name
 
     def ranged(self, headers=None, seen=None, audio=None, cut=0):
         """Answers with ranges, as media servers do; the first `cut` bytes only when that is set."""
@@ -542,6 +778,8 @@ class Downloads(WithLibrary):
                 handler.close_connection = True
         return answer
 
+
+class Downloads(WithDownloads):
     def test_an_empty_answer_is_no_episode(self):
         self.web.routes["/a.mp3"] = (200, AUDIO, b"")
         self.assertFalse(self.fetch(self.episode()).is_downloaded)
@@ -619,21 +857,56 @@ class Downloads(WithLibrary):
         self.web.routes["/a.mp3"] = from_zero
         self.assertEqual(Path(self.fetch(episode_id).file_path).read_bytes(), self.audio)
 
-    def test_what_another_podcast_left_under_the_number_is_not_continued(self):
-        """Up to 0.1.6 an episode could get the number of a deleted one, and unfinished downloads are named by them."""
+    def test_the_start_of_another_file_is_not_continued(self):
+        """The episode has another address since: what is there is the start of the file at the old one."""
         episode_id = self.episode("/old.mp3")
         self.web.routes["/old.mp3"] = self.ranged(cut=9000)
         self.fetch(episode_id)
-        part = self.folder() / f".{episode_id}.part"
-        self.assertTrue(part.exists())
-        left_over = part.read_bytes()
-        self.library.unsubscribe([self.db.get_episode(episode_id).feed_id])
-        self.assertFalse(part.exists())  # nor does it stay behind
-        again = self.episode("/new.mp3")
-        self.folder().mkdir(parents=True, exist_ok=True)
-        (self.folder() / f".{again}.part").write_bytes(left_over)
+        part = self.part(episode_id)
+        self.assertEqual(part.read_bytes(), self.audio[:9000])
+        self.db.update_episode(episode_id, media_url=self.web.base + "/new.mp3")
         self.web.routes["/new.mp3"] = self.ranged(audio=bytes(reversed(self.audio)))
-        self.assertEqual(Path(self.fetch(again).file_path).read_bytes(), bytes(reversed(self.audio)))
+        self.assertEqual(Path(self.fetch(episode_id).file_path).read_bytes(), bytes(reversed(self.audio)))
+        self.assertFalse(part.exists())
+
+    def test_an_unfinished_download_goes_on_where_it_was_begun(self):
+        """Not in the folder its podcast would have today: the host has given it another title since."""
+        episode_id, seen = self.episode(), []
+        self.web.routes["/a.mp3"] = self.ranged(cut=9000)
+        self.fetch(episode_id)
+        part = self.part(episode_id)
+        self.db.update_feed(self.db.get_episode(episode_id).feed_id, title="Renamed")
+        self.assertEqual(self.part(episode_id), part)
+        self.web.routes["/a.mp3"] = self.ranged(seen=seen)
+        done = Path(self.fetch(episode_id).file_path)
+        self.assertEqual((seen, done.parent, done.read_bytes()), (["bytes=9000-"], part.parent, self.audio))
+        self.assertEqual(self.db.here_ids("part"), [])
+        self.fetch(other := self.episode("/b.mp3"))  # not found, so nothing of it stays: no file and no note
+        self.assertEqual((self.db.here_ids("part"), self.db.get_episode(other).is_downloaded), ([], False))
+
+    def test_a_download_that_had_only_just_begun_leaves_no_second_file(self):
+        """omaPOD was killed before anything arrived, and the podcast has another title since."""
+        from omapod.net.downloads import Partial
+
+        episode_id, part = self.episode(), self.folder() / new_partial_name()
+        part.parent.mkdir(parents=True)
+        part.touch()
+        self.db.set_here("part", episode_id, Partial(part.parent.name, part.name).dump())
+        self.db.update_feed(self.db.get_episode(episode_id).feed_id, title="Renamed")
+        self.web.routes["/a.mp3"] = (200, AUDIO, self.audio)
+        done = Path(self.fetch(episode_id).file_path)
+        self.assertEqual([path for path in part.parent.parent.rglob("*") if path.is_file()], [done])
+
+    def test_unfinished_downloads_of_episodes_that_are_gone_do_not_stay(self):
+        """A podcast can go while the background refresh downloads for it, and an episode with what it had noted."""
+        self.web.routes["/a.mp3"] = self.web.routes["/b.mp3"] = self.ranged(cut=9000)
+        gone, there = self.episode("/a.mp3"), self.episode("/b.mp3")
+        self.fetch(gone)
+        self.fetch(there)
+        parts = self.part(gone), self.part(there)
+        self.db.execute("DELETE FROM episodes WHERE id = ?", (gone,))
+        self.library.cleanup_partials()
+        self.assertEqual(([part.exists() for part in parts], self.db.here_ids("part")), ([False, True], [there]))
 
     def slow(self, started, release):
         def answer(handler):
@@ -657,7 +930,7 @@ class Downloads(WithLibrary):
                 self.downloads = self.manager()
             self.library.download([episode_id])
             self.assertTrue(started.wait(10))
-            part = self.folder() / f".{episode_id}.part"
+            part = self.part(episode_id)
             self.wait(lambda: part.exists() and part.stat().st_size == 5000)
             (action or (lambda: self.library.cancel_download(episode_id)))()
             release.set()
@@ -750,6 +1023,239 @@ class Downloads(WithLibrary):
         self.assertTrue(any("b.mp3" in text for text in said), said)
         self.assertTrue(Path(self.db.get_episode(first.id).file_path).is_relative_to(target))
         self.assertEqual(self.db.get_episode(second.id).file_path, second.file_path)
+
+    def test_who_may_read_a_download_is_up_to_the_umask(self):
+        """The download folder can be one that a media server of another account reads."""
+        for umask, mode in ((0o022, 0o644), (0o077, 0o600)):
+            with self.subTest(oct(umask)):
+                self.addCleanup(os.umask, os.umask(umask))
+                self.web.routes[f"/{umask}.mp3"] = (200, AUDIO, self.audio)
+                done = Path(self.fetch(self.episode(f"/{umask}.mp3")).file_path)
+                self.assertEqual(oct(done.stat().st_mode & 0o777), oct(mode))
+                target = Path(self.tmp) / f"moved {umask}"
+                with mock.patch("os.link", side_effect=OSError(errno.EXDEV, os.strerror(errno.EXDEV))):
+                    self.library.move_downloads(str(target))  # to another file system: a copy
+                copied = target / done.parent.name / done.name
+                self.assertEqual(oct(copied.stat().st_mode & 0o777), oct(mode))
+
+    def test_without_hard_links_a_finished_download_is_renamed_not_copied(self):
+        """exFAT and some network folders know no second name for a file. A copy takes the room a second time: on a
+        nearly full stick, the finished download was lost."""
+        full = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        for code in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+            with self.subTest(errno.errorcode[code]):
+                path = f"/{errno.errorcode[code]}.mp3"
+                self.web.routes[path] = (200, AUDIO, self.audio)
+                episode_id = self.episode(path, title="same title")
+                self.folder().mkdir(parents=True, exist_ok=True)
+                (self.folder() / "same title.mp3").write_bytes(b"another file")
+                with mock.patch("os.link", side_effect=OSError(code, os.strerror(code))), \
+                        mock.patch("omapod.config._copy_into", side_effect=full):
+                    done = Path(self.fetch(episode_id).file_path)
+                files = {part.name: part.read_bytes() for part in self.folder().iterdir()}
+                self.assertEqual(sorted(files), ["same title (2).mp3", "same title.mp3"])
+                self.assertEqual((done.name, files["same title.mp3"]), ("same title (2).mp3", b"another file"))
+                self.assertTrue(files[done.name] == self.audio)
+                self.assertEqual(self.db.here_ids("part"), [])
+                self.library.delete_downloads([episode_id])
+
+    def test_a_finished_download_that_cannot_be_renamed_leaves_no_empty_file(self):
+        real = os.replace
+
+        def replace(source, *args, **more):
+            if str(source).endswith(".part"):
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real(source, *args, **more)
+
+        self.web.routes["/a.mp3"] = (200, AUDIO, self.audio)
+        with mock.patch("os.link", side_effect=OSError(errno.EPERM, os.strerror(errno.EPERM))), \
+                mock.patch("os.replace", replace):
+            episode = self.fetch(self.episode())
+        self.assertFalse(episode.is_downloaded)
+        self.assertEqual((list(self.folder().iterdir()), self.db.here_ids("part")), ([], []))
+
+    def test_a_folder_that_does_not_answer_holds_up_only_its_download(self):
+        """A folder on a server that is out of reach can keep whoever opens it waiting for minutes. Nothing the app
+        saves meanwhile waits with it."""
+        from omapod.net import downloads
+
+        for step in ("open_podcast_folder", "create_partial"):
+            with self.subTest(step):
+                real, asked, answers = getattr(downloads, step), threading.Event(), threading.Event()
+                self.addCleanup(answers.set)
+
+                def waiting(*args, **more):
+                    asked.set()
+                    answers.wait(20)
+                    return real(*args, **more)
+
+                self.web.routes[f"/{step}.mp3"] = (200, AUDIO, self.audio)
+                episode_id = self.episode(f"/{step}.mp3")
+                with mock.patch.object(downloads, step, waiting):
+                    self.library.download([episode_id])
+                    self.assertTrue(asked.wait(10))
+                    saving = threading.Thread(target=self.library.save_position, args=(episode_id, 1000), daemon=True)
+                    saving.start()
+                    saving.join(3)
+                    waited = saving.is_alive()
+                    answers.set()
+                    self.wait(lambda: not self.downloads.is_active(episode_id))
+                    saving.join(10)
+                self.assertFalse(waited, "saving waited for the folder")
+                self.assertTrue(self.db.get_episode(episode_id).is_downloaded)
+
+    def test_a_download_the_other_process_begins_at_the_same_moment_is_left_to_it(self):
+        """The app and the background refresh: both found nothing noted, and the other one was first."""
+        from omapod.net import downloads
+
+        episode_id, theirs, seen = self.episode(), new_partial_name(), []
+        real = downloads.create_partial
+
+        def beaten(folder_fd):
+            self.db.set_here("part", episode_id, downloads.Partial(self.folder().name, theirs).dump())
+            return real(folder_fd)
+
+        self.web.routes["/a.mp3"] = self.ranged(seen=seen)
+        with mock.patch.object(downloads, "create_partial", beaten):
+            episode = self.fetch(episode_id)
+        self.assertEqual((episode.is_downloaded, seen, list(self.folder().iterdir())), (False, [], []))
+        self.assertEqual(self.part(episode_id).name, theirs)
+
+
+class TwoLibraries(WithDownloads):
+    """Marketplace review of 0.1.8: two libraries can use one download folder (two accounts and a shared media folder)
+    and have the same podcast, with the same episode under the same number. Both called its unfinished download
+    .<number>.part: each went on with the other's, and removing the podcast in one deleted it for the other."""
+
+    def setUp(self):
+        super().setUp()
+        from omapod import config
+        from omapod.core.library import Library
+        from omapod.db import Database
+
+        config._settings = self.settings  # one settings object, as in the app (downloads_dir reads it)
+        self.settings.set("downloads_dir", str(Path(self.tmp) / "shared"))
+        self.ours = self.db, self.library, self.downloads
+        self.db = Database(Path(self.tmp) / "theirs.db")
+        self.addCleanup(self.db.close)
+        self.library = Library(self.db, self.settings)
+        self.downloads = self.manager()
+        self.theirs = self.db, self.library, self.downloads
+
+    def use(self, library):
+        self.db, self.library, self.downloads = library
+
+    def begin(self, library):
+        """The first 9000 bytes of the episode arrive in this library's download: (its number, the file)."""
+        self.use(library)
+        episode_id = self.episode()
+        self.web.routes["/a.mp3"] = self.ranged(cut=9000)
+        self.fetch(episode_id)
+        return episode_id, self.part(episode_id)
+
+    def test_removing_a_podcast_leaves_the_other_librarys_unfinished_download(self):
+        for begun in (False, True):
+            with self.subTest(begun=begun):
+                their_id, theirs = self.begin(self.theirs)
+                if begun:
+                    our_id, ours = self.begin(self.ours)
+                    self.assertNotEqual(ours, theirs)
+                    self.assertEqual(ours.read_bytes(), self.audio[:9000])
+                else:
+                    self.use(self.ours)
+                    our_id = self.episode()
+                self.assertEqual(our_id, their_id)  # and the podcast has the same title: the same folder
+                self.library.unsubscribe([self.db.get_episode(our_id).feed_id])
+                self.assertEqual([part.name for part in theirs.parent.iterdir()], [theirs.name])
+                self.use(self.theirs)
+                seen = []
+                self.web.routes["/a.mp3"] = self.ranged(seen=seen)
+                self.assertEqual(Path(self.fetch(their_id).file_path).read_bytes(), self.audio)
+                self.assertEqual(seen, ["bytes=9000-"])
+                self.library.unsubscribe([self.db.get_episode(their_id).feed_id])
+
+    def test_a_download_under_way_stays_the_other_librarys(self):
+        """Cancelling, moving the downloads and tidying up at the start, too, only reach what this library began."""
+        _their_id, theirs = self.begin(self.theirs)
+        our_id, ours = self.begin(self.ours)
+        self.library.cleanup_partials()
+        self.assertTrue(ours.exists() and theirs.exists())
+        self.library.move_downloads(str(Path(self.tmp) / "elsewhere"))
+        self.assertEqual((ours.exists(), theirs.exists(), self.db.here_ids("part")), (False, True, []))
+        self.assertFalse(self.db.get_episode(our_id).is_downloaded)
+
+    def test_what_older_versions_left_goes_only_from_omapods_own_folder(self):
+        """.<number>.part does not say whose it is. In a folder the user chose it could be the other library's."""
+        self.use(self.ours)
+        for chosen in (True, False):
+            with self.subTest(chosen=chosen):
+                if not chosen:
+                    self.settings.reset("downloads_dir")
+                episode_id = self.episode(f"/{chosen}.mp3")
+                self.folder().mkdir(parents=True)
+                old, other = self.folder() / f".{episode_id}.part", self.folder() / f".{episode_id + 1}.part"
+                for part in (old, other):
+                    part.write_bytes(self.audio[:9000])
+                noted = {"url": self.web.base + f"/{chosen}.mp3", "etag": "", "modified": "", "total": len(self.audio)}
+                self.db.set_here("part", episode_id, json.dumps(noted))  # as 0.1.8 did
+                self.library.cleanup_partials()
+                self.assertEqual((old.exists(), other.exists(), self.db.here_ids("part")), (chosen, True, []))
+                seen = []
+                self.web.routes[f"/{chosen}.mp3"] = self.ranged(seen=seen)
+                self.assertEqual(Path(self.fetch(episode_id).file_path).read_bytes(), self.audio)
+                self.assertEqual(seen, [None])  # from the start
+                self.assertEqual((old.exists(), other.read_bytes()), (chosen, self.audio[:9000]))
+
+    def test_a_new_partial_never_takes_an_existing_file(self):
+        """Even a random name can already be in use. Only a file this library has noted may be resumed."""
+        self.use(self.ours)
+        episode_id = self.episode()
+        self.folder().mkdir(parents=True)
+        first, second = "a" * 16, "b" * 16
+        other = self.folder() / f".omapod-{first}.part"
+        other.write_bytes(b"not ours")
+        self.web.routes["/a.mp3"] = self.ranged(cut=9000)
+        with mock.patch("omapod.config.secrets.token_hex", side_effect=[first, second]):
+            self.fetch(episode_id)
+        self.assertEqual(other.read_bytes(), b"not ours")
+        self.assertEqual(self.part(episode_id).read_bytes(), self.audio[:9000])
+
+    def test_an_unreadable_note_does_not_authorize_deletion(self):
+        self.use(self.ours)
+        self.settings.reset("downloads_dir")
+        episode_id = self.episode()
+        self.folder().mkdir(parents=True)
+        other = self.folder() / f".{episode_id}.part"
+        other.write_bytes(b"not ours")
+        self.db.set_here("part", episode_id, "{}")
+        self.library.cleanup_partials()
+        self.assertTrue(other.is_file())
+
+    def test_a_finished_download_never_takes_the_name_of_another_file(self):
+        """The name was looked up and then taken: a file the other library finished in between was gone."""
+        from omapod.net.downloads import DownloadManager
+
+        real = DownloadManager._target_name
+
+        def target_name(*args):
+            name = real(*args)
+            (self.folder() / name).write_bytes(b"theirs")
+            return name
+
+        self.web.routes["/a.mp3"] = (200, AUDIO, self.audio)
+        with mock.patch.object(DownloadManager, "_target_name", target_name):
+            done = Path(self.fetch(self.episode()).file_path)
+        files = {part.name: part.read_bytes() for part in self.folder().iterdir()}
+        self.assertEqual(sorted(files), ["a.mp3 (2).mp3", "a.mp3.mp3"])
+        self.assertEqual((files["a.mp3.mp3"], done.name), (b"theirs", "a.mp3 (2).mp3"))
+        self.assertTrue(files[done.name] == self.audio)
+
+    def test_a_download_that_cannot_get_its_name_leaves_nothing(self):
+        self.web.routes["/a.mp3"] = (200, AUDIO, self.audio)
+        with mock.patch("omapod.net.downloads.move_into", side_effect=OSError(5, "Input/output error")):
+            episode = self.fetch(self.episode())
+        self.assertFalse(episode.is_downloaded)
+        self.assertEqual((list(self.folder().iterdir()), self.db.here_ids("part")), ([], []))
 
 
 # ---------------------------------------------------------------- folders of files

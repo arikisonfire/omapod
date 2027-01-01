@@ -10,6 +10,13 @@ from unittest import mock
 FIX = Path(__file__).with_name("fixtures")
 
 
+def new_partial_name():
+    """A file left by a previous run, in the same format as config.create_partial."""
+    import secrets
+
+    return f".omapod-{secrets.token_hex(8)}.part"
+
+
 def make_env():
     tmp = tempfile.mkdtemp(prefix="omapod-test-")
     os.environ["OMAPOD_HOME"] = tmp
@@ -173,17 +180,19 @@ class LibraryTest(unittest.TestCase):
         manager.stop()
 
     def test_resume_partial_download(self):
-        from omapod.net.downloads import DownloadManager
+        from omapod.net.downloads import DownloadManager, Partial
 
         feed_id = self.subscribe()
         manager = DownloadManager(self.library, self.settings)
         self.library.downloads = manager
         episode = next(e for e in self.db.get_episodes(feed_id=feed_id) if e.guid == "ep-3")
         feed = self.db.get_feed(feed_id)
-        part = self.library.feed_folder(feed) / f".{episode.id}.part"
+        part = self.library.feed_folder(feed) / new_partial_name()
         part.parent.mkdir(parents=True, exist_ok=True)
         data = (FIX / "tone.mp3").read_bytes()
         part.write_bytes(data[:10000])
+        noted = Partial(part.parent.name, part.name, episode.media_url, total=len(data))
+        self.db.set_here("part", episode.id, noted.dump())
         manager.start()
         self.library.download([episode.id])
         for _ in range(100):

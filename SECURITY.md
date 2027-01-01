@@ -183,9 +183,15 @@ can put a symbolic link under any name in it at any moment, so in these folders 
 (for folders you added as podcasts, see [Your files](#your-files)):
 
 - It opens the folder once and creates, renames and deletes files relative to that open folder.
-- It writes only through files it created or opened itself, and it opens them without following a link. The
-  unfinished download `.<number>.part`, whose name can be guessed, must be a plain file with that one name;
-  a link, a pipe or a second name of another file loses the name, and a new file takes it.
+- It writes only through files it created or opened itself, and it opens them without following a link. An
+  unfinished download (`.omapod-<random>.part`) must be a plain file with that one name; a link, a pipe or a
+  second name of another file loses the name, and a new file takes it.
+- Another omaPOD library may use the same folder and have the same podcasts. omaPOD reserves a random name
+  exclusively and notes it in this library before writing any data. It resumes and removes only unfinished
+  downloads it has recorded. A finished download gets a free name without replacing an existing file.
+- Up to version 0.1.8 an unfinished download was called `.<number>.part`, which does not tell whose it is. omaPOD
+  deletes those only from its own download folder. In a folder you chose they stay; you can delete them yourself
+  once no older omaPOD uses that folder.
 - A podcast's folder inside the download folder must be a real folder. If a link has its name, omaPOD does not
   download into it, and files reached through it are not its downloads (they are never deleted or moved).
 - Moving downloads never replaces a file and never follows a link in the new folder: a download gets a free

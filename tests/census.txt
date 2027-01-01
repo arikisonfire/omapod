@@ -12,6 +12,7 @@ bus      player/mpris.py              Mpris.start                               
 bus      ui/app.py                    OmaPodApp.notify                              Gio.Notification.new
 bus      ui/app.py                    OmaPodApp.notify                              self.send_notification
 code     ui/app.py                    preload_modules                               importlib.import_module
+file     __main__.py                  _discard_unfinished                           sqlite3.connect
 file     __main__.py                  _swap_in                                      handle.truncate
 file     __main__.py                  _swap_in                                      os.replace
 file     __main__.py                  _swap_in                                      os.unlink
@@ -34,6 +35,9 @@ file     config.py                    _copy_into                                
 file     config.py                    _copy_into                                    os.utime
 file     config.py                    _copy_into                                    shutil.copyfileobj
 file     config.py                    _new_file                                     os.open
+file     config.py                    _rename_into                                  os.open
+file     config.py                    _rename_into                                  os.replace
+file     config.py                    _rename_into                                  os.unlink
 file     config.py                    copy_regular_file                             os.open
 file     config.py                    instance_lock                                 handle.truncate
 file     config.py                    instance_lock                                 open
@@ -49,7 +53,9 @@ file     config.py                    private_file                              
 file     config.py                    private_file                                  os.replace
 file     config.py                    private_file                                  os.unlink
 file     config.py                    remove_download                               os.unlink
-file     config.py                    remove_partials                               os.unlink
+file     config.py                    remove_old_partial                            os.open
+file     config.py                    remove_old_partial                            os.unlink
+file     config.py                    remove_partial                                os.unlink
 file     core/images.py               ImageCache.__init__                           self.folder.mkdir
 file     core/images.py               ImageCache._render                            os.replace
 file     core/images.py               ImageCache._render                            pixbuf.savev
@@ -74,10 +80,9 @@ file     db.py                        write_snapshot                            
 file     db.py                        write_snapshot                                sqlite3.connect
 file     db.py                        write_snapshot                                tempfile.mkstemp
 file     net/downloads.py             DownloadManager._attempt                      handle.truncate
-file     net/downloads.py             DownloadManager._attempt                      os.replace
 file     net/downloads.py             DownloadManager._attempt                      shutil.disk_usage
-file     net/downloads.py             DownloadManager._attempt.discard              os.unlink
-file     net/downloads.py             DownloadManager._download                     os.unlink
+file     net/downloads.py             DownloadManager._begin                        os.unlink
+file     net/downloads.py             DownloadManager._drop                         os.unlink
 file     net/downloads.py             DownloadManager._fetch                        handle.truncate
 file     net/http.py                  describe_certificate                          os.unlink
 file     net/http.py                  describe_certificate                          tempfile.NamedTemporaryFile

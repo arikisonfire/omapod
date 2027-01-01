@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from tests.test_library import FIX, make_env
+from tests.test_library import FIX, make_env, new_partial_name
 
 AUTH = "Basic " + base64.b64encode(b"user:pass").decode()
 FEED = (b"<?xml version='1.0'?><rss version='2.0'><channel><title>Private</title><item><title>One</title>"
@@ -1040,6 +1040,86 @@ class SyncMatching(unittest.TestCase):
         self.assertIsNone(found("1", "", "https://moved.example/feed"))  # two podcasts have it: no guessing
         self.assertEqual(found("only-here", "", None), ids["unique"])
 
+    def test_an_episode_two_podcasts_have_is_the_one_of_the_subscribed(self):
+        """The other device knows the podcast by an address that is not known here, so the file decides. What was heard
+        there was lost when a preview of the podcast, or one no longer subscribed to, had the file as well."""
+        from omapod.models import FEED_ARCHIVED, FEED_PREVIEW, FEED_SUBSCRIBED
+
+        tmp, _settings, db, _library = make_env()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(db.close)
+        for number, states in enumerate(((FEED_SUBSCRIBED, FEED_PREVIEW), (FEED_PREVIEW, FEED_SUBSCRIBED),
+                                         (FEED_SUBSCRIBED, FEED_ARCHIVED), (FEED_ARCHIVED, FEED_SUBSCRIBED),
+                                         (FEED_SUBSCRIBED, FEED_SUBSCRIBED))):
+            media_url, subscribed = f"https://cdn.example/{number}.mp3", []
+            with db.tx() as conn:
+                for place, state in enumerate(states):
+                    feed_id = db.insert_feed(conn, {"url": f"https://{number}-{place}.example/feed", "title": "Cast",
+                                                    "state": state})
+                    episode_id = db.insert_episode(conn, {"feed_id": feed_id, "guid": f"guid-{number}", "title": "E",
+                                                          "pub_date": 1_760_000_000, "media_url": media_url})
+                    if state == FEED_SUBSCRIBED:
+                        subscribed.append(episode_id)
+            for guid in (f"guid-{number}", "renamed", ""):
+                for podcast_url in (None, "https://moved.example/feed"):
+                    with self.subTest(states=states, guid=guid, podcast_url=podcast_url):
+                        episode = db.find_episode_for_sync(guid, media_url, podcast_url)
+                        self.assertIn(episode and episode.id, subscribed)
+
+    def test_an_identifier_the_episode_kept_when_its_file_moved(self):
+        """Some podcasts give the first address of the file as identifier. A device that has not seen the move yet names
+        that one as both, and what was heard there was lost."""
+        tmp, _settings, db, _library = make_env()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(db.close)
+        feed, first = "https://cast.example/feed", "https://cast.example/a.mp3"
+        with db.tx() as conn:
+            feed_id = db.insert_feed(conn, {"url": feed, "title": "Cast", "state": 1})
+            moved = db.insert_episode(conn, {"feed_id": feed_id, "guid": first, "title": "A",
+                                             "media_url": "https://cdn.example/a.mp3"})
+        for podcast_url in (feed, None, "https://moved.example/feed"):
+            with self.subTest(podcast_url):
+                episode = db.find_episode_for_sync(first, first, podcast_url)
+                self.assertEqual(episode and episode.id, moved)
+
+    def test_an_address_the_latest_episode_always_has_says_little_about_which_one_is_meant(self):
+        """What was heard of an episode not known here yet would have been noted for another one."""
+        tmp, _settings, db, _library = make_env()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(db.close)
+        feed, latest = "https://news.example/feed", "https://news.example/latest.mp3"
+        with db.tx() as conn:
+            feed_id = db.insert_feed(conn, {"url": feed, "title": "News", "state": 1})
+            editions = (("monday", 1_760_000_000), ("wednesday", 1_760_172_800), ("tuesday", 1_760_086_400))
+            ids = {guid: db.insert_episode(conn, {"feed_id": feed_id, "guid": guid, "title": guid, "pub_date": at,
+                                                  "media_url": latest}) for guid, at in editions}
+            alone = db.insert_episode(conn, {"feed_id": feed_id, "guid": "special", "title": "Special",
+                                             "media_url": "https://news.example/special.mp3"})
+
+        def found(guid, media_url=latest, podcast_url=feed):
+            episode = db.find_episode_for_sync(guid, media_url, podcast_url)
+            return episode.id if episode else None
+
+        for podcast_url in (feed, None, "https://moved.example/feed"):
+            with self.subTest(podcast_url):
+                self.assertEqual({guid: found(guid, podcast_url=podcast_url) for guid in ids}, ids)
+                self.assertIsNone(found("thursday", podcast_url=podcast_url))
+                self.assertEqual(found("", podcast_url=podcast_url), ids["wednesday"])  # some apps send no guid
+        self.assertEqual(found("renamed", "https://news.example/special.mp3"), alone)  # one episode's: as AntennaPod
+        with db.tx() as conn:
+            oldest = db.insert_episode(conn, {"feed_id": feed_id, "title": "Sunday", "media_url": latest,
+                                              "pub_date": 1_759_913_600})
+        self.assertNotEqual(found(""), oldest)
+        self.assertEqual(found(""), ids["wednesday"])
+        with db.tx() as conn:  # another podcast has the address as well, for an episode between those two
+            other_id = db.insert_feed(conn, {"url": "https://all.example/feed", "title": "All of it", "state": 1})
+            db.insert_episode(conn, {"feed_id": other_id, "guid": "all", "title": "all", "media_url": latest,
+                                     "pub_date": 1_760_100_000})
+        for podcast_url in (feed, None, "https://moved.example/feed"):
+            with self.subTest(podcast_url, podcasts=2):
+                self.assertEqual({guid: found(guid, podcast_url=podcast_url) for guid in ids}, ids)
+                self.assertIsNone(found("thursday", podcast_url=podcast_url))
+
 
 class DatabaseImport(unittest.TestCase):
     def test_copy_of_the_replaced_database_includes_the_latest_changes(self):
@@ -1069,6 +1149,33 @@ class DatabaseImport(unittest.TestCase):
         backup = glob.glob(path + ".before-import-*")[0]
         self.assertEqual(titles(backup), ["Recent"])
         self.assertEqual(Path(backup).stat().st_mode & 0o777, 0o600)
+
+    def test_unfinished_downloads_of_the_replaced_library_go_with_it(self):
+        """No library knows of them any more. Those of another library in the same folder stay."""
+        import sqlite3
+
+        from omapod.__main__ import _apply_pending_import
+        from omapod.net.downloads import Partial
+
+        tmp, _settings, db, _library = make_env()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        from omapod.config import paths
+
+        folder = paths.default_downloads / "Cast"
+        folder.mkdir(parents=True)
+        ours, theirs = folder / new_partial_name(), folder / new_partial_name()
+        for part in (ours, theirs):
+            part.write_bytes(b"the start of an episode")
+        db.set_here("part", 1, Partial("Cast", ours.name, "https://p.example/1.mp3").dump())
+        db.set_here("part", 2, '{"url": "https://p.example/2.mp3", "etag": "", "modified": "", "total": 0}')  # 0.1.8
+        imported = sqlite3.connect(str(paths.db) + ".import")
+        db.conn().backup(imported)
+        imported.execute("DELETE FROM meta")
+        imported.commit()
+        imported.close()
+        db.close()
+        _apply_pending_import()
+        self.assertEqual([part.name for part in folder.iterdir()], [theirs.name])
 
 
 class Backups(Servers):
@@ -1623,9 +1730,9 @@ class SharedFolders(SharedFolder):
 
 
 class SharedDownloadFolder(SharedFolder):
-    """The download folder the user chose is such a folder too (a shared media folder). Downloads are written to
-    .<episode id>.part in their podcast's folder, a name anyone can work out, so here no race is needed: the link
-    waits there before the download starts."""
+    """The download folder the user chose is such a folder too (a shared media folder). An unfinished download has a
+    random name in its podcast's folder, but whoever can write the folder sees it there, so here no race is needed:
+    the link waits under that name before the download goes on."""
 
     def setUp(self):
         super().setUp()
@@ -1640,6 +1747,15 @@ class SharedDownloadFolder(SharedFolder):
                                                    "state": FEED_SUBSCRIBED})
         self.folder = self.shared / "Shared Cast"
         self.folder.mkdir()
+
+    def begun(self, episode_id, path="/ep.mp3", total=0):
+        """Where the unfinished download of an episode is, as the library notes it. The file itself is not there."""
+        from omapod.net.downloads import Partial
+
+        part = self.folder / new_partial_name()
+        noted = Partial(self.folder.name, part.name, self.server.base + path, total=total)
+        self.db.set_here("part", episode_id, noted.dump())
+        return part
 
     def episode(self, title, path="/ep.mp3", feed_id=None):
         with self.db.tx() as conn:
@@ -1670,7 +1786,7 @@ class SharedDownloadFolder(SharedFolder):
                 ("a pipe", os.mkfifo)):
             with self.subTest(title):
                 episode_id = self.episode(title)
-                part = self.folder / f".{episode_id}.part"
+                part = self.begun(episode_id)
                 plant(part)
                 episode, reason = self.download(episode_id)
                 self.assertEqual(self.victim.read_bytes(), b"years of work")
@@ -1685,8 +1801,6 @@ class SharedDownloadFolder(SharedFolder):
     def test_a_stale_part_starts_again_and_a_good_one_continues(self):
         """What the old code did by name (truncate after HTTP 416, append to resume) now goes through the open
         file."""
-        from omapod.net.downloads import Partial
-
         ranges = []
 
         def media(handler):
@@ -1714,8 +1828,7 @@ class SharedDownloadFolder(SharedFolder):
             with self.subTest(title):
                 del ranges[:]
                 episode_id = self.episode(title, "/ranges.mp3")
-                (self.folder / f".{episode_id}.part").write_bytes(left_over)
-                self.db.set_here("part", episode_id, Partial(self.server.base + "/ranges.mp3", total=size).dump())
+                self.begun(episode_id, "/ranges.mp3", size).write_bytes(left_over)
                 episode, reason = self.download(episode_id)
                 self.assertTrue(episode.is_downloaded, reason)
                 self.assertEqual(Path(episode.file_path).read_bytes(), self.audio)
@@ -1774,11 +1887,10 @@ class TwoProcesses(Servers):
         self.assertIsNone(instance_lock("refresh"))
         lock.close()
 
-    def test_a_download_running_in_the_other_process_is_left_alone(self):
-        import fcntl
-
+    def begun(self):
+        """A download that was begun: (the server, its episode, where it is, a function that goes on with it)."""
         from omapod.models import FEED_SUBSCRIBED
-        from omapod.net.downloads import DownloadManager
+        from omapod.net.downloads import DownloadManager, Partial
 
         server = self.host()
         server.routes["/ep.mp3"] = (200, {"Content-Type": "audio/mpeg"}, (FIX / "tone.mp3").read_bytes())
@@ -1787,9 +1899,11 @@ class TwoProcesses(Servers):
                                                  "state": FEED_SUBSCRIBED})
             episode_id = self.db.insert_episode(conn, {"feed_id": feed_id, "guid": "e", "title": "E",
                                                        "media_url": server.base + "/ep.mp3"})
-        part = self.library.feed_folder(self.db.get_feed(feed_id)) / f".{episode_id}.part"
+        part = self.library.feed_folder(self.db.get_feed(feed_id)) / new_partial_name()
         part.parent.mkdir(parents=True)
         part.write_bytes(b"written by the other process")
+        noted = Partial(part.parent.name, part.name, server.base + "/ep.mp3")
+        self.db.set_here("part", episode_id, noted.dump())
         manager = DownloadManager(self.library, self.settings)
         self.library.downloads = manager
         manager.start()
@@ -1801,6 +1915,12 @@ class TwoProcesses(Servers):
             while manager.active_ids() and time.monotonic() < deadline:
                 time.sleep(0.05)
 
+        return server, episode_id, part, download
+
+    def test_a_download_running_in_the_other_process_is_left_alone(self):
+        import fcntl
+
+        server, episode_id, part, download = self.begun()
         with open(part, "ab") as other:
             fcntl.flock(other, fcntl.LOCK_EX)
             download()
@@ -1809,6 +1929,25 @@ class TwoProcesses(Servers):
         part.unlink()
         download()
         self.assertTrue(self.db.get_episode(episode_id).is_downloaded)
+
+    def test_a_download_the_other_process_has_just_finished_does_not_begin_again(self):
+        """Opened while the other one still wrote it, locked when that one was done."""
+        from omapod.net import downloads
+
+        server, episode_id, part, download = self.begun()
+        real = downloads.open_partial
+
+        def open_partial(folder_fd, name):
+            handle = real(folder_fd, name)
+            part.rename(part.with_name("E.mp3"))
+            self.db.forget_here("part", episode_id)
+            return handle
+
+        with mock.patch.object(downloads, "open_partial", open_partial):
+            download()
+        self.assertEqual(server.seen, [])
+        self.assertEqual([(p.name, p.read_bytes()) for p in part.parent.iterdir()],
+                         [("E.mp3", b"written by the other process")])
 
 
 class PrivateFiles(unittest.TestCase):
